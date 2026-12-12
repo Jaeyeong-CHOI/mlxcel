@@ -371,7 +371,7 @@ fn sanitize_drops_mtp_tensors() {
 
 /// A tiny Mellum with non-degenerate weights and a 4-token sliding window, so
 /// a short prompt wraps the rotating ring.
-fn tiny_random_wrapper() -> super::mellum::MellumWrapper {
+fn tiny_verify_wrapper(exact_projections: bool) -> super::mellum::MellumWrapper {
     let mut args = tiny_config(false);
     args.sliding_window = 4;
     let mut weights = tiny_weights(&args);
@@ -389,6 +389,30 @@ fn tiny_random_wrapper() -> super::mellum::MellumWrapper {
             })
             .collect();
         weights.insert(name.clone(), mlxcel_core::from_slice_f32(&values, &shape));
+    }
+    if exact_projections {
+        // Exactly representable projections keep the sliding ring active on
+        // devices that reduce f32 GEMV and GEMM in different orders.
+        for (name, weight) in &mut weights {
+            let shape = mlxcel_core::array_shape(weight);
+            if shape.len() != 2 || name == "model.embed_tokens.weight" {
+                continue;
+            }
+            let values: Vec<f32> = (0..shape[0] * shape[1])
+                .map(|i| {
+                    let diagonal = i / shape[1] % shape[1] == i % shape[1];
+                    if diagonal
+                        && (name == "lm_head.weight"
+                            || name.contains("self_attn") && !name.contains("layers.3."))
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            *weight = mlxcel_core::from_slice_f32(&values, &shape);
+        }
     }
     MellumModel::sanitize(&mut weights, &args).expect("sanitize");
     super::mellum::MellumWrapper::new(MellumModel::from_weights(&weights, &args).expect("build"))
@@ -410,14 +434,41 @@ fn logits_of(array: &mlxcel_core::MlxArray) -> Vec<f32> {
 fn sliding_rollback_after_verify_matches_shorter_forward() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prompt = [1, 5, 2, 7, 3, 6, 4];
+    check_sliding_rollback(&prompt, false, false);
+    // With three occupied slots the first row fills the window; the next
+    // two overwrite slots 0 and 1 in that same verify call.
+    check_sliding_rollback(&prompt[..3], true, false);
+    check_sliding_rollback(&prompt, true, false);
+}
+
+#[test]
+fn mellum_inexact_batched_head_keeps_the_serial_chain() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    check_sliding_rollback(&[1, 5, 2], true, true);
+}
+
+fn check_sliding_rollback(prompt: &[i32], exact: bool, corrupt: bool) {
     let block = [2, 6, 1];
     let next = [5];
     let whole = 0..prompt.len();
     let mut diffs = Vec::new();
+    let spec = tiny_verify_wrapper(exact);
+    spec.verify_gate.corrupt_head.set(corrupt);
+    assert!(spec.mtp_exactness_allows(block.len()));
+    if exact {
+        assert_eq!(spec.use_batched_verify(block.len()), !corrupt);
+    }
     for keep in 0..=block.len() {
-        let spec = tiny_random_wrapper();
-        spec.mtp_prefill_for_sequence(&prompt, std::slice::from_ref(&whole), None);
-        spec.mtp_verify_for_sequence(&block, None);
+        spec.reset_caches();
+        spec.mtp_prefill_for_sequence(prompt, std::slice::from_ref(&whole), None);
+        let before = spec.verify_gate.batched_heads.get();
+        let (verified, _) = spec.mtp_verify_for_sequence(&block, None);
+        if exact {
+            assert_eq!(
+                spec.verify_gate.batched_heads.get() - before,
+                usize::from(!corrupt)
+            );
+        }
         spec.mtp_rollback_for_sequence(None, (block.len() - keep) as i32)
             .expect("rollback");
         assert_eq!(
@@ -429,14 +480,16 @@ fn sliding_rollback_after_verify_matches_shorter_forward() {
         // The classic chain through the plain `LanguageModel::forward` path
         // (no lookahead scope, no undo log): prefill, then one decode step
         // per kept token.
-        let chain = tiny_random_wrapper();
+        let chain = tiny_verify_wrapper(exact);
         let classic = |ids: &[i32]| {
             let ids = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
             mlxcel_core::generate::LanguageModel::forward(&chain, &ids, &mut [], None)
         };
-        classic(&prompt);
-        for &token in &block[..keep] {
-            classic(&[token]);
+        classic(prompt);
+        for (i, &token) in block[..keep].iter().enumerate() {
+            let expected = classic(&[token]);
+            let got = mlxcel_core::generate::logits_at_position(&verified, i);
+            assert_eq!(logits_of(&got), logits_of(&expected));
         }
         let chain_logits = classic(&next);
 

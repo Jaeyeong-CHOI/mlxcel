@@ -22,35 +22,17 @@
 //! behind the shared
 //! [`mtp_exactness_gate`](crate::models::speculative_exactness::mtp_exactness_gate).
 //!
-//! ## Why the verify forward runs one position at a time
-//!
-//! The temperature-0 contract is that a verify block emits the logits the
-//! same number of single-token decode steps would. A Nemotron-H Mamba mixer
-//! does not use the same arithmetic at `T = 1` and at `T > 1`: one token takes
-//! the fused single-step kernel ([`super::NemotronHMamba2Mixer`]'s
-//! `forward_fused` / `ssm_step_kernel`), a longer input takes the chunked SSD
-//! scan, and the two do not agree bit for bit. Every quantized projection adds
-//! its own `M = 1` versus `M = K` kernel split on top. So the verify forward
-//! issues exactly the calls classic decode issues, one `[1, 1]` input after
-//! another through [`NemotronHModel::hidden_layer_stack`], and is equal to the
-//! chain by construction rather than by measurement.
-//!
-//! That choice is also what makes the rollback capture free: the conv window
-//! and the SSM state after position `i` are the Mamba cache entries between
-//! step `i` and step `i + 1` (upstream's `_mamba_update_timewise` state
-//! history), and handing them back is a handle copy.
-//!
-//! The cost is that the target runs `block` decode steps per round whether or
-//! not the drafts are accepted, so this pairing does not make decode faster
-//! than classic decode; it makes the bundled head usable and exact. Batching
-//! a sub-operation across the block is a follow-up, and each one has to keep
-//! [`NemotronHModel::probe_block_chain_exactness`] equal on a real checkpoint.
+//! Verify attention, feed-forward layers and the head across positions,
+//! but never run the chunked Mamba scan: its arithmetic differs from T=1.
+//! The per-step conv and SSM snapshots let a rejection restore any prefix.
+//! A failed batch probe keeps the original serial verify path.
 
 use mlxcel_core::cache::LayerState;
 use mlxcel_core::prefill_plan::{PrefillCaps, PrefillChunk, PrefillPlan};
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{LentNemotronCaches, NemotronHModel, NemotronLayerCache, NemotronMambaCache};
+use crate::models::nemotron_h_mtp_config::MAX_BLOCK_SIZE;
 use crate::models::speculative_exactness::{
     BlockChainExactness, ProbeKey, compare_block_against_chain, mtp_exactness_gate,
 };
@@ -82,14 +64,14 @@ pub(crate) struct NemotronVerifyOutput {
     pub(crate) capture: NemotronSpeculativeCapture,
 }
 
-fn clone_mamba_state(cache: &NemotronMambaCache) -> NemotronMambaCache {
+pub(super) fn clone_mamba_state(cache: &NemotronMambaCache) -> NemotronMambaCache {
     NemotronMambaCache {
         conv_state: cache.conv_state.as_ref().map(|a| mlxcel_core::copy(a)),
         ssm_state: cache.ssm_state.as_ref().map(|a| mlxcel_core::copy(a)),
     }
 }
 
-fn concat_rows(rows: &[UniquePtr<MlxArray>]) -> UniquePtr<MlxArray> {
+pub(super) fn concat_rows(rows: &[UniquePtr<MlxArray>]) -> UniquePtr<MlxArray> {
     let refs: Vec<&MlxArray> = rows
         .iter()
         .map(|row| row.as_ref().expect("a forward returns an array"))
@@ -162,6 +144,28 @@ impl NemotronHModel {
         })
     }
 
+    fn verify_batched(
+        &self,
+        tokens: &[i32],
+        caches: &mut [NemotronLayerCache],
+    ) -> NemotronVerifyOutput {
+        let mut mamba = Vec::new();
+        let h = self.embeddings.forward(&draws::as_input(tokens));
+        let hidden = self.hidden_layer_stack_with_capture(h, caches, Some(&mut mamba));
+        let logits = self.lm_head.forward(&hidden);
+        #[cfg(test)]
+        let logits = self.verify_gate.test_head(logits);
+        mlxcel_core::eval(&logits);
+        NemotronVerifyOutput {
+            logits,
+            hidden,
+            capture: NemotronSpeculativeCapture {
+                block_len: tokens.len(),
+                mamba,
+            },
+        }
+    }
+
     /// Verify forward over `tokens` (`[bonus] ++ draft`), one decode step per
     /// position (see the module docs), recording the Mamba state after each.
     fn forward_speculative(
@@ -222,7 +226,14 @@ impl NemotronHModel {
         if tokens.is_empty() {
             return Err("Nemotron-H MTP verify: empty block".to_string());
         }
-        self.with_speculative_caches(state, |caches| self.forward_speculative(tokens, caches))
+        let batched = self.verify_gate.approved(self.verify_key(tokens.len()));
+        self.with_speculative_caches(state, |caches| {
+            if batched {
+                self.verify_batched(tokens, caches)
+            } else {
+                self.forward_speculative(tokens, caches)
+            }
+        })
     }
 
     /// Rewind `caches` to the first `keep` positions of the block `capture`
@@ -324,23 +335,35 @@ impl NemotronHModel {
         self.config.vocab_size
     }
 
-    /// Whether MTP may engage on this checkpoint at `block_size`.
-    ///
-    /// There is no static kernel prerequisite: the verify forward is the
-    /// decode chain (see the module docs), so the answer is the measured
-    /// [`Self::probe_block_chain_exactness`], memoized per (model, block
-    /// width) through [`mtp_exactness_gate`], which also owns the decline
-    /// log and the `MLXCEL_MTP_ALLOW_INEXACT` override.
-    ///
-    /// Used by: `speculative_burst::mtp_capable_target`, the offline
-    /// `run_offline_mtp` gate, `speculative_bench`.
-    pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
-        let key = ProbeKey {
+    fn verify_key(&self, block_size: usize) -> ProbeKey {
+        ProbeKey {
             block_size: block_size as u32,
             hidden_size: self.config.hidden_size as u32,
             num_hidden_layers: self.layers.len() as u32,
-        };
-        mtp_exactness_gate(key, || self.probe_block_chain_exactness(block_size))
+        }
+    }
+
+    pub(super) fn use_batched_verify(&self, block_size: usize) -> bool {
+        (2..=MAX_BLOCK_SIZE).contains(&block_size)
+            && self
+                .verify_gate
+                .mtp_exactness_gate(self.verify_key(block_size), || {
+                    self.probe_verify(block_size, true)
+                })
+    }
+
+    /// A width that fails the optimization probe can still use serial MTP.
+    /// Used by: the offline and scheduler MTP gates.
+    pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
+        let allowed = mtp_exactness_gate(self.verify_key(block_size), || {
+            self.probe_block_chain_exactness(block_size)
+        });
+        if allowed {
+            // The global verdict can come from another checkpoint with the
+            // same geometry. Only this instance can approve its batched path.
+            self.use_batched_verify(block_size);
+        }
+        allowed
     }
 
     /// Measure, on this loaded checkpoint, whether verify blocks of
@@ -350,6 +373,22 @@ impl NemotronHModel {
     ///
     /// Used by: [`Self::mtp_exactness_allows`].
     pub fn probe_block_chain_exactness(&self, block_size: usize) -> BlockChainExactness {
+        if block_size > MAX_BLOCK_SIZE {
+            return BlockChainExactness::NotRun("block width exceeds the Nemotron-H MTP limit");
+        }
+        if self.use_batched_verify(block_size) {
+            BlockChainExactness::Equal
+        } else {
+            self.probe_verify(block_size, false)
+        }
+    }
+
+    fn probe_verify(&self, block_size: usize, batched: bool) -> BlockChainExactness {
+        let verify = if batched {
+            Self::verify_batched
+        } else {
+            Self::forward_speculative
+        };
         if block_size < 2 {
             return BlockChainExactness::NotRun("block width below 2 drafts nothing");
         }
@@ -392,7 +431,7 @@ impl NemotronHModel {
                     for token in &mut wrong[1..] {
                         *token = (*token + 1) % vocab as i32;
                     }
-                    let rejected = self.forward_speculative(&wrong, &mut block_caches);
+                    let rejected = verify(self, &wrong, &mut block_caches);
                     block_positions.push(draws::position_bytes(&rejected.logits, 0));
                     if Self::rollback_speculative(&mut block_caches, &rejected.capture, 1).is_err()
                     {
@@ -404,7 +443,7 @@ impl NemotronHModel {
                     }
                     continue;
                 }
-                let out = self.forward_speculative(block, &mut block_caches);
+                let out = verify(self, block, &mut block_caches);
                 for index in 0..block.len() {
                     block_positions.push(draws::position_bytes(&out.logits, index as i32));
                 }

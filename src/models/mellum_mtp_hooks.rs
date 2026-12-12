@@ -23,19 +23,10 @@
 //! server borrows it from the pool) and on the wrapper's fallback slot
 //! otherwise (the offline CLI).
 //!
-//! ## Why the verify replays decode steps
-//!
-//! The temperature-0 contract is that a verify block emits the tokens the
-//! classic decode chain would. Mellum's sliding layers keep a
-//! `RotatingKVCache` whose ring, once the window has filled, is read in
-//! physical slot order by the single-token decode step. A multi-token append
-//! rewrites that layout (`update_concat`), so a batched verify past the window
-//! leaves the ring in a state classic decode never produces, and its rollback
-//! cannot restore the rows the block overwrote. The verify therefore runs the
-//! block one token at a time through the decode step's own graph
-//! ([`MellumModel::forward_hidden_with_caches`] at `L = 1`), so every cache
-//! write and every attention call is the one classic decode makes, and the
-//! logits are byte-identical by construction rather than by measurement.
+//! Verify projections, full attention and MLPs as a block. Sliding attention
+//! must see the same physical slot order as decode, even across a wrap:
+//! split the projected Q/K/V into single-row ring writes and SDPA calls.
+//! A failed exactness probe leaves the serial verify chain active.
 //!
 //! The rollback uses the rotating cache's decode-write undo log (issue
 //! #2159): each sliding layer logs at least `block_size` writes, and the
@@ -52,7 +43,46 @@ use mlxcel_core::cache::{
 };
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::MellumWrapper;
+use super::{Attention, MellumWrapper, RotatingKVCache, layer_state_as_interface};
+use crate::models::speculative_exactness::{
+    BlockChainExactness, ProbeKey, compare_block_against_chain,
+};
+use crate::models::speculative_exactness_draws as draws;
+
+impl Attention {
+    /// Keep the ring in decode layout. A multi-token update_concat would
+    /// reorder it and bypass the overwrite log needed for rejected drafts.
+    fn verify_sliding(
+        &self,
+        x: &MlxArray,
+        cache: &mut RotatingKVCache,
+        width: i32,
+    ) -> UniquePtr<MlxArray> {
+        let (q, k, v) = self.project_qkv(x, 1, width, cache.offset);
+        let mut rows = Vec::with_capacity(width as usize);
+        for i in 0..width {
+            let row = |a: &MlxArray, heads| {
+                mlxcel_core::slice(a, &[0, 0, i, 0], &[1, heads, i + 1, self.head_dim])
+            };
+            let (keys, values) =
+                cache.update_and_fetch(row(&k, self.num_kv_heads), row(&v, self.num_kv_heads));
+            rows.push(mlxcel_core::causal_attention(
+                &row(&q, self.num_heads),
+                &keys,
+                &values,
+                self.scale,
+                0.0,
+                self.window_size,
+            ));
+            flush_decode_undo_rows(std::iter::once(&mut *cache));
+        }
+        let refs: Vec<&MlxArray> = rows
+            .iter()
+            .map(|r| r.as_ref().expect("attention row"))
+            .collect();
+        self.project_attention(&mlxcel_core::concatenate_many(&refs, 2), 1, width)
+    }
+}
 
 impl MellumWrapper {
     /// Run `f` over the sequence's layer state, or over the fallback slot when
@@ -108,47 +138,67 @@ impl MellumWrapper {
         })
     }
 
-    /// Verify `input_ids` (`[1, block]`) on the sequence's state as `block`
-    /// single-token decode steps: `(logits [1, block, vocab], post-norm hidden
-    /// [1, block, hidden])`. See the module docs for why the block is not one
-    /// batched forward.
-    ///
+    /// Return the logits and post-norm hidden for each position. A shortened
+    /// final block uses the serial path unless separately approved.
     /// Used by: `MellumMtpTargetAdapter::verify_forward`.
     pub(crate) fn mtp_verify_for_sequence(
         &self,
         tokens: &[i32],
         state: Option<&mut [LayerState]>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        let batched = self.verify_gate.approved(self.verify_key(tokens.len()));
+        self.with_mtp_state(state, |caches| self.verify(tokens, caches, batched))
+    }
+
+    fn verify(
+        &self,
+        tokens: &[i32],
+        caches: &mut [LayerState],
+        batched: bool,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let block = tokens.len().max(1);
-        self.with_mtp_state(state, |caches| {
-            for layer in caches.iter_mut() {
-                if let LayerState::Rotating(cache) = layer
-                    && cache.decode_undo_depth() < block
-                {
-                    cache.set_decode_undo_depth(block);
-                }
-            }
-            let mut logits = Vec::with_capacity(tokens.len());
-            let mut hidden = Vec::with_capacity(tokens.len());
+        for layer in caches.iter_mut() {
+            if let LayerState::Rotating(cache) = layer
+                && cache.decode_undo_depth() < block
             {
-                let _scope = DecodeLookaheadAppendScope::enter();
-                for &token in tokens {
-                    let ids = mlxcel_core::from_slice_i32(&[token], &[1, 1]);
-                    let h = self.model.forward_hidden_with_caches(&ids, caches);
-                    // Each step's undo-row copies are scheduled right after
-                    // its forward is built, before the next step's writes
-                    // (the `flush_decode_undo_rows` contract).
-                    flush_decode_undo_rows(caches.iter_mut().filter_map(|layer| match layer {
-                        LayerState::Rotating(cache) => Some(cache),
-                        _ => None,
-                    }));
-                    let normed = self.model.norm.forward(&h);
-                    logits.push(self.model.project_normed(&normed));
-                    hidden.push(normed);
-                }
+                cache.set_decode_undo_depth(block);
             }
-            (concat_positions(&logits), concat_positions(&hidden))
-        })
+        }
+        let _scope = DecodeLookaheadAppendScope::enter();
+        if batched {
+            let mut h = self.model.embed_tokens.forward(&draws::as_input(tokens));
+            for (layer, state) in self.model.layers.iter().zip(caches.iter_mut()) {
+                h = match state {
+                    LayerState::Rotating(ring) => layer.forward_with_attention(&h, |x| {
+                        layer.self_attn.verify_sliding(x, ring, block as i32)
+                    }),
+                    full => layer.forward(&h, layer_state_as_interface(full), None),
+                };
+            }
+            let normed = self.model.norm.forward(&h);
+            let logits = self.model.project_normed(&normed);
+            #[cfg(test)]
+            let logits = self.verify_gate.test_head(logits);
+            return (logits, normed);
+        }
+        let mut logits = Vec::with_capacity(tokens.len());
+        let mut hidden = Vec::with_capacity(tokens.len());
+
+        for &token in tokens {
+            let ids = mlxcel_core::from_slice_i32(&[token], &[1, 1]);
+            let h = self.model.forward_hidden_with_caches(&ids, caches);
+            // Each step's undo-row copies are scheduled right after
+            // its forward is built, before the next step's writes
+            // (the `flush_decode_undo_rows` contract).
+            flush_decode_undo_rows(caches.iter_mut().filter_map(|layer| match layer {
+                LayerState::Rotating(cache) => Some(cache),
+                _ => None,
+            }));
+            let normed = self.model.norm.forward(&h);
+            logits.push(self.model.project_normed(&normed));
+            hidden.push(normed);
+        }
+        (concat_positions(&logits), concat_positions(&hidden))
     }
 
     /// Unwind the last `rejected` verify positions from every layer of the
@@ -199,13 +249,81 @@ impl MellumWrapper {
         })
     }
 
-    /// Whether MTP may engage on this model at `block_size`.
-    ///
-    /// The verify replays decode steps, so the block is byte-identical to
-    /// the chain by construction and there is nothing to measure. What can
-    /// still fail is the rollback: the rotating cache's undo log covers FP16
-    /// storage only, so a sliding layer stored in any other mode declines.
-    ///
+    fn verify_key(&self, block_size: usize) -> ProbeKey {
+        ProbeKey {
+            block_size: block_size as u32,
+            hidden_size: mlxcel_core::array_shape(&self.model.norm.weight)[0] as u32,
+            num_hidden_layers: self.model.layers.len() as u32,
+        }
+    }
+
+    pub(in crate::models) fn use_batched_verify(&self, block_size: usize) -> bool {
+        block_size > 1
+            && self
+                .verify_gate
+                .mtp_exactness_gate(self.verify_key(block_size), || {
+                    self.probe_block_chain_exactness(block_size)
+                })
+    }
+
+    /// Compare two consecutive blocks including a rejected tail and the
+    /// next decode after rollback, always on private state.
+    fn probe_block_chain_exactness(&self, width: usize) -> BlockChainExactness {
+        let vocab = self.model.vocab_size;
+        if width < 2 || vocab < 2 {
+            return BlockChainExactness::NotRun("degenerate block width or vocabulary");
+        }
+        let window = self.model.sliding_window;
+        let long = (window > 0).then(|| draws::past_window(window as usize));
+        let lengths = draws::prompt_lengths(16, 2, long);
+        draws::run_draws(&lengths, |draw, length| {
+            let prompt = draws::prompt_tokens(draw, length, vocab);
+            let walk = draws::block_tokens(draw, 2 * width + 1, vocab);
+            let mut chain = self.fresh_state();
+            let mut batch = self.fresh_state();
+            for state in [&mut chain, &mut batch] {
+                self.mtp_prefill_for_sequence(
+                    &prompt,
+                    std::slice::from_ref(&(0..length)),
+                    Some(state),
+                );
+            }
+            let reference: Vec<_> = walk
+                .iter()
+                .map(|&token| {
+                    let logits = self
+                        .model
+                        .forward_with_caches(&draws::as_input(&[token]), &mut chain);
+                    draws::position_bytes(&logits, 0)
+                })
+                .collect();
+
+            let mut actual = Vec::with_capacity(walk.len());
+            for block in walk[..2 * width].chunks(width) {
+                let (logits, _) = self.verify(block, &mut batch, true);
+                for i in 0..width {
+                    actual.push(draws::position_bytes(&logits, i as i32));
+                }
+            }
+            if self
+                .mtp_rollback_for_sequence(Some(&mut batch), (width - 1) as i32)
+                .is_err()
+            {
+                return BlockChainExactness::NotRun("sliding rollback failed");
+            }
+            for &token in &walk[width + 1..] {
+                let logits = self
+                    .model
+                    .forward_with_caches(&draws::as_input(&[token]), &mut batch);
+                actual.push(draws::position_bytes(&logits, 0));
+            }
+            let mut expected = reference[..2 * width].to_vec();
+            expected.extend_from_slice(&reference[width + 1..]);
+            compare_block_against_chain(&actual, &expected)
+        })
+    }
+
+    /// A rotating cache still needs FP16 decode undo even for serial MTP.
     /// Used by: `speculative_burst::mtp_capable_target`, the offline
     /// `run_offline_mtp` gate.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
@@ -223,7 +341,10 @@ impl MellumWrapper {
                 tracing::warn!("Mellum MTP declined: {reason}");
                 false
             }
-            None => true,
+            None => {
+                self.use_batched_verify(block_size);
+                true
+            }
         }
     }
 

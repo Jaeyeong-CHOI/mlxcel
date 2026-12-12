@@ -32,10 +32,9 @@
 //! ## Exactness
 //!
 //! The prefill splits the prompt where classic serving does
-//! ([`mtp_prefill_ranges`]), and the verify replays the block as single-token
-//! decode steps with an exact undo log on the rotating caches; see
-//! `mellum_mtp_hooks` for why. Temperature-0 output is the classic decode's,
-//! past the sliding window included.
+//! ([`mtp_prefill_ranges`]). Verify batches only approved widths and keeps
+//! the rotating-cache writes in decode order with an exact undo log; see
+//! `mellum_mtp_hooks` for the probe and serial fallback.
 //!
 //! ## Hidden-state semantics
 //!

@@ -1946,6 +1946,10 @@ fn nemotron_h_ssm_a_is_float32_and_finite_for_an_f16_a_log() {
 /// A three-layer hybrid (Mamba, attention, MoE) with synthetic dense weights:
 /// every block kind the MTP verify and rollback hooks touch (issue #3260).
 pub(crate) fn hybrid_mtp_model() -> super::NemotronHModel {
+    hybrid_mtp_fixture(false)
+}
+
+fn hybrid_mtp_fixture(exact_projections: bool) -> super::NemotronHModel {
     use crate::models::embedding_test_support::Rng;
     use mlxcel_core::dtype;
     use mlxcel_core::weights::WeightMap;
@@ -2028,6 +2032,23 @@ pub(crate) fn hybrid_mtp_model() -> super::NemotronHModel {
         &[4, 8, 16],
         0.1,
     );
+    if exact_projections {
+        // Keep the random Mamba mixer and attention K/V, but remove the
+        // downstream reduction-order differences in f32 GEMV vs GEMM.
+        for (name, shape) in [
+            (format!("{attention}.o_proj.weight"), vec![8, 8]),
+            (format!("{moe}.switch_mlp.fc2.weight"), vec![4, 8, 16]),
+        ] {
+            weights.insert(name, mlxcel_core::zeros(&shape, dtype::FLOAT32));
+        }
+        let head: Vec<f32> = (0..16 * 8)
+            .map(|i| if i / 8 % 8 == i % 8 { 1.0 } else { 0.0 })
+            .collect();
+        weights.insert(
+            "lm_head.weight".into(),
+            mlxcel_core::from_slice_f32(&head, &[16, 8]),
+        );
+    }
     super::NemotronHModel::from_weights(
         config,
         weights,
@@ -2060,11 +2081,32 @@ fn raw_bytes(a: &MlxArray) -> Vec<u8> {
 /// (server).
 #[test]
 fn mamba_rollback_matches_shorter_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for exact in [false, true] {
+        let model = hybrid_mtp_fixture(exact);
+        if exact {
+            assert!(
+                model.use_batched_verify(4),
+                "the exact fixture must take the batched path"
+            );
+        }
+        let before = model.verify_gate.batched_heads.get();
+        check_mamba_rollback(&model);
+        if exact {
+            // Count the real verifies independently of the probe above.
+            assert!(model.verify_gate.batched_heads.get() > before);
+        }
+        assert!(
+            model.probe_block_chain_exactness(3).is_equal(),
+            "the selected verify path must match the decode chain"
+        );
+    }
+}
+
+fn check_mamba_rollback(model: &super::NemotronHModel) {
     use mlxcel_core::cache::LayerState;
     use mlxcel_core::generate::LanguageModel;
     use mlxcel_core::prefill_plan::PrefillChunk;
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let model = hybrid_mtp_model();
     let prompt = [1, 2, 3];
     let block = [4, 5, 6, 7];
     let next = [9];
@@ -2103,13 +2145,13 @@ fn mamba_rollback_matches_shorter_forward() {
             );
 
             // Reference: a plain forward over the first `keep` tokens.
-            let mut plain = super::NemotronHModel::make_caches(&model);
+            let mut plain = super::NemotronHModel::make_caches(model);
             let _ = model.last_logits_with_caches(&ids(&prompt), &mut plain, prompt.len() - 1);
             if keep > 0 {
                 let _ = model.forward_with_caches(&ids(&block[..keep]), &mut plain);
             }
             // Chain reference: the same tokens one decode step at a time.
-            let mut chain = super::NemotronHModel::make_caches(&model);
+            let mut chain = super::NemotronHModel::make_caches(model);
             let _ = model.last_logits_with_caches(&ids(&prompt), &mut chain, prompt.len() - 1);
             let mut chain_logits = Vec::new();
             for token in &block[..keep] {
@@ -2200,9 +2242,47 @@ fn mamba_rollback_matches_shorter_forward() {
             .is_err(),
         "keeping more than the block is refused"
     );
+}
+
+#[test]
+fn nemotron_global_mtp_hit_still_probes_the_loaded_checkpoint() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let first = hybrid_mtp_fixture(true);
+    assert!(first.mtp_exactness_allows(4));
+    for corrupt in [false, true] {
+        let next = hybrid_mtp_fixture(true);
+        next.verify_gate.corrupt_head.set(corrupt);
+        assert!(next.mtp_exactness_allows(4));
+        let probes = next.verify_gate.batched_heads.get();
+        assert!(probes > 0, "global approval must not skip the local probe");
+        assert_eq!(next.use_batched_verify(4), !corrupt);
+        assert!(next.mtp_exactness_allows(4));
+        assert_eq!(next.verify_gate.batched_heads.get(), probes);
+        assert!(!next.use_batched_verify(crate::models::nemotron_h_mtp_config::MAX_BLOCK_SIZE + 1));
+        assert_eq!(next.verify_gate.batched_heads.get(), probes);
+    }
+}
+
+#[test]
+fn nemotron_inexact_batched_head_keeps_the_serial_chain() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = hybrid_mtp_fixture(true);
+    model.verify_gate.corrupt_head.set(true);
+    assert!(model.mtp_exactness_allows(4));
+    assert!(!model.use_batched_verify(4));
+    // Leave the broken projection enabled: any accidental batched forward
+    // now fails the existing byte-for-byte chain and rollback checks.
+    let before = model.verify_gate.batched_heads.get();
+    check_mamba_rollback(&model);
+    assert_eq!(model.verify_gate.batched_heads.get(), before);
+    model.verify_gate.corrupt_head.set(false);
     assert!(
-        model.probe_block_chain_exactness(3).is_equal(),
-        "the verify block is the decode chain"
+        !model.use_batched_verify(4),
+        "decline cached for this width"
+    );
+    assert!(
+        model.use_batched_verify(5),
+        "different width probes independently"
     );
 }
 

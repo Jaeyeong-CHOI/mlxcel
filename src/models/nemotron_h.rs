@@ -1989,6 +1989,7 @@ pub struct NemotronHModel {
     block_types: Vec<BlockType>,
     /// Fallback slot for id-less bare `forward` calls (CLI / benchmarks).
     fallback: RefCell<Vec<NemotronLayerCache>>,
+    verify_gate: crate::models::speculative_exactness::BatchedVerifyGate,
     /// Opaque C++ handle for full-model decode (0 = not registered).
     /// When non-zero, `forward_with_caches` uses `nemotron_decode_step`
     /// for single-token decode instead of the Rust per-layer loop.
@@ -2667,6 +2668,17 @@ impl NemotronHModel {
         starting_hidden: UniquePtr<MlxArray>,
         caches: &mut [NemotronLayerCache],
     ) -> UniquePtr<MlxArray> {
+        self.hidden_layer_stack_with_capture(starting_hidden, caches, None)
+    }
+
+    /// In a verify block only Mamba has a recurrent state. Split at the
+    /// mixer, not at the model boundary, to keep all other layers batched.
+    fn hidden_layer_stack_with_capture(
+        &self,
+        starting_hidden: UniquePtr<MlxArray>,
+        caches: &mut [NemotronLayerCache],
+        mut capture: Option<&mut Vec<Vec<NemotronMambaCache>>>,
+    ) -> UniquePtr<MlxArray> {
         let profile_blocks = std::env::var("MLXCEL_PROFILE_BLOCKS").is_ok();
         let mut mamba_ns = 0u128;
         let mut attn_ns = 0u128;
@@ -2705,7 +2717,22 @@ impl NemotronHModel {
                 let cache_entry = &mut caches[cache_idx];
                 match (block_type, cache_entry) {
                     (BlockType::Mamba, NemotronLayerCache::Mamba(mc)) => {
-                        h = layer.forward(&h, None, Some(mc), None);
+                        if let Some(history) = capture.as_deref_mut() {
+                            let mut states = Vec::with_capacity(seq_len as usize + 1);
+                            states.push(mtp_hooks::clone_mamba_state(mc));
+                            let rows: Vec<_> = (0..seq_len as usize)
+                                .map(|i| {
+                                    let row = mlxcel_core::generate::logits_at_position(&h, i);
+                                    let out = layer.forward(&row, None, Some(mc), None);
+                                    states.push(mtp_hooks::clone_mamba_state(mc));
+                                    out
+                                })
+                                .collect();
+                            history.push(states);
+                            h = mtp_hooks::concat_rows(&rows);
+                        } else {
+                            h = layer.forward(&h, None, Some(mc), None);
+                        }
                     }
                     (BlockType::Attention, NemotronLayerCache::Attention(kv)) => {
                         h = layer.forward(&h, attn_mask.as_deref(), None, Some(kv));
@@ -2950,6 +2977,7 @@ impl NemotronHModel {
             lm_head,
             block_types,
             fallback: RefCell::new(internal_caches),
+            verify_gate: Default::default(),
             c_handle: 0,
         };
 

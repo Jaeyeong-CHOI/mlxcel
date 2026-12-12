@@ -360,7 +360,89 @@ fn failed_probe_reason(
     }
 }
 
-pub fn mtp_exactness_gate<F>(key: ProbeKey, mut probe: F) -> bool
+/// Run the same kernel retry for both whole-drafter and batched-verify gates.
+fn measure_exactness(
+    key: ProbeKey,
+    mut probe: impl FnMut() -> BlockChainExactness,
+) -> (BlockChainExactness, Option<BlockChainExactness>) {
+    let verdict = probe();
+    let retried = if verdict.is_equal() {
+        None
+    } else {
+        retry_without_qmv_wide(key, &mut probe, &verdict)
+    };
+    (verdict, retried)
+}
+
+/// Unlike a whole-drafter decline, a failed verify optimization keeps MTP
+/// active on the serial chain. Keep its decisions local to this checkpoint:
+/// neither another target's verdict nor ALLOW_INEXACT can enable batching.
+/// Used by: Mellum and Nemotron-H MTP target hooks.
+#[derive(Default)]
+pub(crate) struct BatchedVerifyGate {
+    decisions: std::cell::RefCell<HashMap<ProbeKey, bool>>,
+    #[cfg(test)]
+    pub(crate) corrupt_head: std::cell::Cell<bool>,
+    #[cfg(test)]
+    pub(crate) batched_heads: std::cell::Cell<usize>,
+}
+
+impl BatchedVerifyGate {
+    /// Never probe in a timed decode or on a live sequence. The controller
+    /// can shorten a block; unmeasured tail widths stay serial.
+    pub(crate) fn approved(&self, key: ProbeKey) -> bool {
+        self.decisions.borrow().get(&key) == Some(&true)
+    }
+
+    pub(crate) fn mtp_exactness_gate(
+        &self,
+        key: ProbeKey,
+        probe: impl FnMut() -> BlockChainExactness,
+    ) -> bool {
+        if let Some(&decision) = self.decisions.borrow().get(&key) {
+            return decision;
+        }
+        let (verdict, retried) = measure_exactness(key, probe);
+        let exact = retried.as_ref().unwrap_or(&verdict).is_equal();
+        if exact {
+            tracing::info!(
+                block_size = key.block_size,
+                "MTP batched verify passed the exactness probe"
+            );
+        } else {
+            tracing::warn!(
+                block_size = key.block_size,
+                "MTP batched verify declined: {} Using the serial verify chain.",
+                failed_probe_reason(&verdict, retried.as_ref(), qmv_wide_pinned_by_operator())
+            );
+        }
+        self.decisions.borrow_mut().insert(key, exact);
+        exact
+    }
+
+    /// Fault injection scoped to one test checkpoint, not the process.
+    #[cfg(test)]
+    pub(crate) fn test_head(
+        &self,
+        logits: mlxcel_core::UniquePtr<mlxcel_core::MlxArray>,
+    ) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
+        self.batched_heads.set(self.batched_heads.get() + 1);
+        if self.corrupt_head.get() {
+            mlxcel_core::ones(
+                &mlxcel_core::array_shape(&logits),
+                mlxcel_core::array_dtype(&logits),
+            )
+        } else {
+            logits
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.decisions.borrow_mut().clear();
+    }
+}
+
+pub fn mtp_exactness_gate<F>(key: ProbeKey, probe: F) -> bool
 where
     F: FnMut() -> BlockChainExactness,
 {
@@ -370,12 +452,7 @@ where
         return cached.decision;
     }
 
-    let verdict = probe();
-    let retried = if verdict.is_equal() {
-        None
-    } else {
-        retry_without_qmv_wide(key, &mut probe, &verdict)
-    };
+    let (verdict, retried) = measure_exactness(key, probe);
     let exact = verdict.is_equal() || retried.as_ref().is_some_and(BlockChainExactness::is_equal);
     let decision = exact || allow_inexact();
     let failure_reason = (!exact)

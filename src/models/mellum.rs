@@ -311,47 +311,7 @@ impl Attention {
         let b = shape[0];
         let l = shape[1];
 
-        // Project Q, K, V.
-        let q = self.q_proj.forward(x);
-        let k = self.k_proj.forward(x);
-        let v = self.v_proj.forward(x);
-
-        // Reshape to [batch, seq_len, n_heads, head_dim].
-        let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.head_dim]);
-        let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
-        let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
-
-        // QK-RMSNorm over head_dim, applied BEFORE transpose and RoPE.
-        let q = self.q_norm.forward(&q);
-        let k = self.k_norm.forward(&k);
-
-        // Transpose to [batch, n_heads, seq_len, head_dim].
-        let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
-        let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
-        let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
-
-        let offset = cache.offset();
-
-        // Apply RoPE: YaRN frequencies for full-attention layers, default RoPE
-        // for sliding layers.
-        let (q, k) = if let Some(ref freqs) = self.rope_freqs {
-            let (q, k) = if (self.rope_mscale - 1.0).abs() > 1e-6 {
-                (
-                    mlxcel_core::multiply_scalar(&q, self.rope_mscale),
-                    mlxcel_core::multiply_scalar(&k, self.rope_mscale),
-                )
-            } else {
-                (q, k)
-            };
-            let q = mlxcel_core::fast_rope_with_freqs(&q, self.head_dim, false, 1.0, offset, freqs);
-            let k = mlxcel_core::fast_rope_with_freqs(&k, self.head_dim, false, 1.0, offset, freqs);
-            (q, k)
-        } else {
-            let q = mlxcel_core::fast_rope(&q, self.head_dim, false, self.rope_base, 1.0, offset);
-            let k = mlxcel_core::fast_rope(&k, self.head_dim, false, self.rope_base, 1.0, offset);
-            (q, k)
-        };
-
+        let (q, k, v) = self.project_qkv(x, b, l, cache.offset());
         // Update KV cache and get sliced views.
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
 
@@ -383,8 +343,65 @@ impl Attention {
             mlxcel_core::causal_attention(&q, &cache_k, &cache_v, self.scale, 0.0, self.window_size)
         };
 
+        self.project_attention(&attn_out, b, l)
+    }
+
+    fn project_qkv(
+        &self,
+        x: &MlxArray,
+        b: i32,
+        l: i32,
+        offset: i32,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    ) {
+        // Project Q, K, V.
+        let q = self.q_proj.forward(x);
+        let k = self.k_proj.forward(x);
+        let v = self.v_proj.forward(x);
+
+        // Reshape to [batch, seq_len, n_heads, head_dim].
+        let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.head_dim]);
+        let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
+        let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
+
+        // QK-RMSNorm over head_dim, applied BEFORE transpose and RoPE.
+        let q = self.q_norm.forward(&q);
+        let k = self.k_norm.forward(&k);
+
+        // Transpose to [batch, n_heads, seq_len, head_dim].
+        let q = mlxcel_core::transpose_axes(&q, &[0, 2, 1, 3]);
+        let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
+        let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
+
+        // Apply RoPE: YaRN frequencies for full-attention layers, default RoPE
+        // for sliding layers.
+        let (q, k) = if let Some(ref freqs) = self.rope_freqs {
+            let (q, k) = if (self.rope_mscale - 1.0).abs() > 1e-6 {
+                (
+                    mlxcel_core::multiply_scalar(&q, self.rope_mscale),
+                    mlxcel_core::multiply_scalar(&k, self.rope_mscale),
+                )
+            } else {
+                (q, k)
+            };
+            let q = mlxcel_core::fast_rope_with_freqs(&q, self.head_dim, false, 1.0, offset, freqs);
+            let k = mlxcel_core::fast_rope_with_freqs(&k, self.head_dim, false, 1.0, offset, freqs);
+            (q, k)
+        } else {
+            let q = mlxcel_core::fast_rope(&q, self.head_dim, false, self.rope_base, 1.0, offset);
+            let k = mlxcel_core::fast_rope(&k, self.head_dim, false, self.rope_base, 1.0, offset);
+            (q, k)
+        };
+
+        (q, k, v)
+    }
+
+    fn project_attention(&self, attn_out: &MlxArray, b: i32, l: i32) -> UniquePtr<MlxArray> {
         // Transpose back and reshape.
-        let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
+        let attn_out = mlxcel_core::transpose_axes(attn_out, &[0, 2, 1, 3]);
         let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.num_heads * self.head_dim]);
 
         self.o_proj.forward(&attn_out)
@@ -702,8 +719,16 @@ impl DecoderLayer {
         cache: &mut dyn CacheInterface,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_with_attention(x, |normed| self.self_attn.forward(normed, cache, mask))
+    }
+
+    fn forward_with_attention(
+        &self,
+        x: &MlxArray,
+        attention: impl FnOnce(&MlxArray) -> UniquePtr<MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
-        let attn_out = self.self_attn.forward(&normed, cache, mask);
+        let attn_out = attention(&normed);
         let h = mlxcel_core::add(x, &attn_out);
 
         let normed = self.post_attention_layernorm.forward(&h);
@@ -857,6 +882,7 @@ pub struct MellumModel {
     /// The sliding layers' `RotatingKVCache` window, validated at load
     /// (issue #2790).
     pub sliding_window: i32,
+    vocab_size: usize,
     pub eos_token_ids: Vec<i32>,
 }
 
@@ -1146,6 +1172,7 @@ impl MellumModel {
             norm,
             lm_head,
             sliding_window,
+            vocab_size: args.vocab_size,
             eos_token_ids,
         })
     }
@@ -1239,6 +1266,7 @@ pub(crate) fn get_weight_copy(
 pub struct MellumWrapper {
     model: MellumModel,
     fallback: RefCell<Vec<LayerState>>,
+    pub(super) verify_gate: crate::models::speculative_exactness::BatchedVerifyGate,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
@@ -1248,6 +1276,7 @@ impl MellumWrapper {
         Self {
             model,
             fallback,
+            verify_gate: Default::default(),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
         }
     }
@@ -1335,6 +1364,7 @@ impl mlxcel_core::generate::LanguageModel for MellumWrapper {
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
+        self.verify_gate.clear();
         self.kv_cache_layer_modes.set(modes);
         self.reset_caches();
     }

@@ -2801,9 +2801,7 @@ fn run_offline_mtp(
     }
 
     // Nemotron-H exactness gate (#3260): the same single call the server's
-    // `mtp_capable_target` makes. The verify forward is the single-token
-    // decode chain, so the probe is expected to pass on every backend; a
-    // divergence still declines.
+    // `mtp_capable_target` makes. Try batched verify first, then the serial chain.
     let nemotron_text = match model {
         LoadedModel::NemotronH(nemotron) => Some(nemotron),
         LoadedModel::NemotronHNanoOmniVLM(vlm) => Some(&vlm.text_model),
@@ -2845,8 +2843,7 @@ fn run_offline_mtp(
     }
 
     // Mellum (#3263): the same single call the server's `mtp_capable_target`
-    // makes. The verify replays decode steps, so only the rollback's FP16
-    // rotating-storage requirement can decline.
+    // makes. Both verify paths need FP16 rotating storage for rollback.
     if let LoadedModel::Mellum(mellum) = model
         && !mellum.mtp_exactness_allows(block_size)
     {

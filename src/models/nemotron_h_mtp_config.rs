@@ -40,7 +40,7 @@ const DEFAULT_BLOCK_SIZE: usize = 2;
 /// Largest accepted `block_size`; mirrors the other block drafters
 /// (`raon_dflash2::MAX_BLOCK_SIZE`). A larger value would size the per-round
 /// draft loop and verify block from an unchecked config field.
-const MAX_BLOCK_SIZE: usize = 16;
+pub(super) const MAX_BLOCK_SIZE: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct NemotronHMtpConfig {

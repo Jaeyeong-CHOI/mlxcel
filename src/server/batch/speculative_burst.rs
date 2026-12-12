@@ -777,13 +777,9 @@ pub(crate) fn mtp_capable_target(model: &LoadedModel, block_size: usize) -> bool
         // over `KVCache`, no Metal-only kernel prerequisite: the whole
         // condition is the measured block-vs-chain probe.
         LoadedModel::Glm4MoeLite(m) => m.mtp_exactness_allows(block_size),
-        // Mellum (issue #3263) paired with its bundled `mtp.*` head. The
-        // verify replays decode steps, so the gate only checks that the
-        // rotating caches can be rolled back (FP16 sliding storage).
+        // Both families fall back to serial verify on a failed batch probe.
+        // Mellum also needs FP16 sliding storage to undo rejected rows.
         LoadedModel::Mellum(m) => m.mtp_exactness_allows(block_size),
-        // Nemotron-H (issue #3260) paired with its bundled `nemotron_h_mtp`
-        // head. The verify forward is the single-token decode chain, so no
-        // backend prerequisite applies; the probe still decides.
         LoadedModel::NemotronH(m) => m.mtp_exactness_allows(block_size),
         LoadedModel::NemotronHNanoOmniVLM(vlm) => vlm.text_model.mtp_exactness_allows(block_size),
         _ => false,

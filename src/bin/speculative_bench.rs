@@ -560,6 +560,19 @@ fn run_mtp(
         mlxcel::model_variant_label(&model)
     );
 
+    // Prime the requested verify width before timing. The four-token warmup
+    // can exercise only a shortened block, and the probe includes a prefill.
+    let allowed = match &model {
+        LoadedModel::Mellum(m) => m.mtp_exactness_allows(block_size),
+        LoadedModel::NemotronH(m) => m.mtp_exactness_allows(block_size),
+        LoadedModel::NemotronHNanoOmniVLM(vlm) => vlm.text_model.mtp_exactness_allows(block_size),
+        _ => true,
+    };
+    anyhow::ensure!(
+        allowed,
+        "MTP bench: target declined block_size={block_size}"
+    );
+
     let prompt_tokens = encode_prompt(&tokenizer, prompt)?;
     eprintln!(
         "[bench/mtp] Prompt {} tokens, max_new {}",
