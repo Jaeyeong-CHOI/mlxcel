@@ -122,6 +122,7 @@ jobs:
       windows_cache_trust: ${{ steps.filter.outputs.windows_cache_trust }}
       cpu_link: ${{ steps.filter.outputs.cpu_link }}
       overlay_host: ${{ steps.filter.outputs.overlay_host }}
+      qwen4_quantizer: ${{ steps.filter.outputs.qwen4_quantizer }}
       webui_contract: ${{ steps.filter.outputs.webui_contract }}
       workflows: ${{ steps.filter.outputs.workflows }}
       webui_bundle: ${{ steps.filter.outputs.webui_bundle }}
@@ -305,6 +306,9 @@ jobs:
               # rocm_runtime_dir_test.sh checks that the IREE shim reruns the
               # mixed-runtime guard (#3599).
               - 'src/lib/mlxcel-xla/csrc/xla_local_task.c'
+            qwen4_quantizer:
+              - 'scripts/quantize_qwen4_moe*.py'
+              - 'scripts/ci/qwen4_quantizer_requirements.txt'
             # The OpenAPI contract, its generated DTO, the requirement map and
             # the fixtures. The checker reads docs/webui/** and
             # tests/fixtures/webui/** and nothing else, so a frontend component
@@ -870,6 +874,25 @@ jobs:
           persist-credentials: false
       - name: Run the tests/ Python suites
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+  qwen4-quantizer:
+    name: qwen4-quantizer
+    needs: changes
+    # Install MLX only when the quantizer, its tests or its pin change.
+    # The synthetic checkpoints run on hosted Linux CPU wheels, so fork
+    # PRs need no access to a self-hosted macOS runner.
+    if: needs.changes.outputs.qwen4_quantizer == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned MLX CPU backend
+        run: python3 -m pip install -r scripts/ci/qwen4_quantizer_requirements.txt
+      - name: Test the Qwen4 MoE quantizer
+        run: python3 scripts/quantize_qwen4_moe_test.py -v
 
   llama-compat-manifest:
     name: llama-compat manifest

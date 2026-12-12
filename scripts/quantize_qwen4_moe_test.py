@@ -245,14 +245,21 @@ class QuantizeQwen4MoeTest(unittest.TestCase):
                 if group is None:
                     continue
                 module = module_of(key)
-                scales = out[module + ".scales"].astype(mx.float32)
+                scales = out[module + ".scales"]
+                biases = out[module + ".biases"]
+                self.assertEqual(scales.dtype, mx.bfloat16, key)
+                self.assertEqual(biases.dtype, mx.bfloat16, key)
+                # The CPU backend can round the bf16 product before adding
+                # the bias. Widen the stored parameters so the round trip
+                # has only the final bf16 rounding assumed by the bound.
+                scales = scales.astype(mx.float32)
                 restored = mx.dequantize(
                     out[module + ".weight"],
-                    out[module + ".scales"],
-                    out[module + ".biases"],
+                    scales,
+                    biases.astype(mx.float32),
                     group_size=64,
                     bits=bits,
-                ).astype(mx.float32)
+                ).astype(mx.bfloat16).astype(mx.float32)
                 self.assertEqual(restored.shape, shape, key)
                 source = self.source[key].astype(mx.float32)
                 grouped = (*shape[:-1], -1, 64)
