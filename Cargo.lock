@@ -2265,6 +2265,7 @@ dependencies = [
  "mime_guess",
  "minijinja",
  "mlxcel-core",
+ "mlxcel-gguf",
  "mlxcel-model-spec",
  "mlxcel-surgery",
  "mlxcel-xla",
@@ -2324,6 +2325,18 @@ dependencies = [
  "tokenizers",
  "tracing",
  "unicode-script",
+]
+
+[[package]]
+name = "mlxcel-gguf"
+version = "0.10.0-rc.1"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers",
 ]
 
 [[package]]

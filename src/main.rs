@@ -198,6 +198,24 @@ enum Commands {
     #[command(verbatim_doc_comment)]
     Download(DownloadArgs),
 
+    /// Convert a GGUF file to an MLX checkpoint.
+    ///
+    /// Writes a directory that every other command takes as its model. The
+    /// weights, the configuration and the tokenizer all come from the GGUF.
+    /// Quantized weights keep their values where MLX has a matching format,
+    /// so nothing is quantized a second time except Q6_K tensors.
+    ///
+    /// Handles dense Llama, Mistral, Qwen2 and Qwen3 text models with Q4_0,
+    /// Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, F16, BF16
+    /// and F32 tensors.
+    ///
+    /// Examples:
+    ///
+    ///     mlxcel convert -m Qwen3-0.6B-Q5_K_M.gguf -o models/qwen3-0.6b
+    ///     mlxcel run models/qwen3-0.6b
+    #[command(verbatim_doc_comment)]
+    Convert(commands::ConvertArgs),
+
     /// Detect objects or document regions in an image.
     ///
     /// Loads an RT-DETRv2, PP-DocLayoutV3, YOLO11, or RF-DETR checkpoint and
@@ -3895,6 +3913,7 @@ fn cli_model_dir(command: &Commands) -> Option<&std::path::Path> {
         Commands::List(_)
         | Commands::Arch(_)
         | Commands::Download(_)
+        | Commands::Convert(_)
         | Commands::Rm(_)
         | Commands::PrepareExternalPle(_)
         | Commands::PrepareExpertStream(_) => None,
@@ -4091,6 +4110,7 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Inspect(args) => commands::run_inspect(args),
         Commands::Download(args) => commands::run_download(args),
+        Commands::Convert(args) => commands::run_convert(args),
         Commands::Detect(args) => commands::run_detect(args),
         Commands::Predict(args) => commands::run_predict(args),
         Commands::GenerateImage(args) => commands::run_generate_image(args),

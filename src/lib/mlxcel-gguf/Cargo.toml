@@ -1,0 +1,28 @@
+# GGUF reader and GGUF to MLX checkpoint converter behind `mlxcel convert`.
+#
+# A leaf on purpose: it depends on neither MLX nor mlxcel-core, so
+# `cargo test -p mlxcel-gguf` runs in seconds without building MLX C++, and the
+# code that parses files from the internet stays in one small crate that forbids
+# `unsafe`.
+[package]
+name = "mlxcel-gguf"
+version = "0.10.0-rc.1"
+edition = "2024"
+description = "GGUF to MLX checkpoint conversion for mlxcel"
+repository = "https://github.com/lablup/mlxcel"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+half = "2"
+safetensors = "0.8.0"
+serde_json = "1.0"
+thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3"
+# Loads the generated tokenizer.json the way the runtime does.
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }

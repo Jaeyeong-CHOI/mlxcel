@@ -56,7 +56,7 @@ Add `-p` for a single reply, and `-n` to limit its length:
 mlxcel run gemma-4-E2B-it-qat-4bit -p "Hello, world!" -n 100
 ```
 
-A model can be a name from [mlx-community](https://huggingface.co/mlx-community), a Hugging Face `owner/name` ID or a local directory. It must be an MLX SafeTensors checkpoint, not a GGUF file; see [Choosing a checkpoint](docs/choosing-a-checkpoint.md) if you only find GGUF.
+A model can be a name from [mlx-community](https://huggingface.co/mlx-community), a Hugging Face `owner/name` ID or a local directory. It must be an MLX SafeTensors checkpoint. If you only find GGUF, `mlxcel convert` turns Llama, Mistral and Qwen files into one; see [Choosing a checkpoint](docs/choosing-a-checkpoint.md#if-you-only-found-gguf).
 
 To check whether a model fits in memory before loading it:
 

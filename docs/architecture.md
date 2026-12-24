@@ -37,6 +37,7 @@ src/
 ├── tokenizer/                   # tokenizer loading helpers
 ├── lora/                        # LoRA adapter loading
 ├── lib/mlxcel-core/             # MLX C++ FFI crate and low-level generation primitives
+├── lib/mlxcel-gguf/             # GGUF to MLX checkpoint conversion (`mlxcel convert`)
 ├── lib/mlxcel-mlx-pin/          # MLX-pin parser unit-test leaf crate
 ├── lib/mlxcel-model-spec/       # backend-neutral model facts shared by MLX and OpenXLA
 ├── lib/mlxcel-surgery/          # load-time weight surgery (`--surgery`, default-on)
@@ -118,6 +119,18 @@ upstream MLX.
 - `shard`: `is_plain_shard_name`, the rule every `model.safetensors.index.json` reader applies before joining a shard name onto the model directory.
 - `stop_tokens`: per-family stop and chat turn-end tokens (`<end_of_turn>`, `<|im_end|>`, `<|end|>`, ...). `loading::read_eos_token_ids` resolves them through the checkpoint tokenizer for the OpenXLA session and the MLX CLI and server; an MLX `eos_token_ids` override, which has no tokenizer, uses the ids of the family's reference vocabulary (#4190).
 - `tensor_names`: per-family wrapper roots (Qwen3.5 text under `model.language_model.`, `language_model.model.`, or `model.`; Gemma 3n under `model.` or at the top level). The MLX sanitize rewrites keys with `TensorFamily::to_canonical`; the OpenXLA loader calls `resolve_root` once per checkpoint and rewrites its expected names to that root, so a missing tensor still fails with its exact name (#4191).
+
+## `mlxcel-gguf`
+
+`src/lib/mlxcel-gguf/` converts a GGUF file into an MLX checkpoint directory for `mlxcel convert`. It depends on neither MLX nor `mlxcel-core`, forbids `unsafe`, and is tested in seconds with `cargo test -p mlxcel-gguf`.
+
+- `reader`: the GGUF container. The files come from the internet, so every count, length and offset is checked against the file before it is used.
+- `blocks`: ggml's quantized blocks. Types with 32 weights per scale map onto MLX affine quantization without a second rounding; Q6_K is quantized again at 8 bits. The tests compare against values from the official `gguf` package.
+- `model`: hyperparameters, tensor names and shapes, `config.json`, and undoing the row order that llama.cpp's exporter gives the Q and K weights of Llama models. Unknown tensors and hyperparameters are refused or reported, never dropped silently.
+- `tokenizer`: `tokenizer.json`, the chat template and the stop tokens. The rules that split text are listed by name, each checked against an original tokenizer.
+- `writer`: the SafeTensors file, written one tensor at a time, in a directory that takes its final name when it is complete.
+
+It does not use MLX's own GGUF loader, which decodes half of every Q4_K block with the wrong scale (antirez/gguf-tools#34), expands the K-quants to float16, and is considered deprecated by the MLX maintainers (ml-explore/mlx#5131).
 
 ## mlxcelverse: the MLX-side layer
 

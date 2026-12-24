@@ -158,6 +158,10 @@ fn gguf_diagnostic_names_the_value_the_reason_and_a_replacement() {
         "diagnostic must name the format: {text}"
     );
     assert!(
+        text.contains("mlxcel convert -m models/gemma-3-4b-it-Q4_K_M.gguf -o gemma-3-4b-it\n"),
+        "diagnostic must give the conversion command: {text}"
+    );
+    assert!(
         text.contains("-m mlx-community/gemma-3-4b-it-4bit"),
         "diagnostic must offer a concrete MLX replacement: {text}"
     );
@@ -174,8 +178,8 @@ fn split_diagnostic_says_splits_are_not_reassembled() {
             .expect_err("a split GGUF shard must be rejected");
     let text = format!("{err}");
     assert!(
-        text.contains("split GGUF"),
-        "diagnostic must name the split: {text}"
+        text.contains("split GGUF") && text.contains("llama-gguf-split --merge"),
+        "diagnostic must name the split and how to join it: {text}"
     );
     assert!(
         text.contains("-m mlx-community/DeepSeek-V3-4bit"),

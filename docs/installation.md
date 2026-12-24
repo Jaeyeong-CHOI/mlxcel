@@ -1765,7 +1765,7 @@ Measured on GB10 (2026-10, lablup/mlxcel#2108): about 2.5 minutes cold, includin
 changes what they cover rather than only how fast they run. The workspace root
 in this repository is itself the `mlxcel` package, so a bare `cargo test` or
 `cargo clippy` here resolves to `-p mlxcel` and never builds `mlxcel-core`,
-`mlxcel-mlx-pin`, `mlxcel-model-spec`, `mlxcel-surgery` or `mlxcel-xla`. Until #1007 the gate did exactly that, which
+`mlxcel-gguf`, `mlxcel-mlx-pin`, `mlxcel-model-spec`, `mlxcel-surgery` or `mlxcel-xla`. Until #1007 the gate did exactly that, which
 left 1754 tests unrun, 1354 of them in `mlxcel-core`, the crate holding the MLX
 `cxx` bridge, `layers.rs`, the KV cache and the quantization loaders. The lint
 half of the hole is easier to miss: `--all-targets` without `--workspace` does
@@ -1780,7 +1780,7 @@ that `release.yml` runs, which would start compiling the default-off
 
 Each member builds at the feature set the root selects. `mlxcel-core` resolves
 to `metal` and `accelerate` through the root package's forwarding, so there is
-one build of it shared by every member. `mlxcel-mlx-pin`, `mlxcel-model-spec`,
+one build of it shared by every member. `mlxcel-gguf`, `mlxcel-mlx-pin`, `mlxcel-model-spec`,
 `mlxcel-surgery` and `mlxcel-xla` resolve to their empty defaults; in particular `mlxcel-xla`'s
 `iree` feature stays off, so its build script skips the native shim and the gate
 needs no IREE distribution. The code behind `iree`, `diagnostics` and
@@ -1789,10 +1789,11 @@ dist to check (see `scripts/iree/setup-macos.sh`). `mlxcel-mlx-pin` is a leaf
 with no production role, holding the unit tests for the MLX-pin logic in
 `mlxcel-core/build_support/mlx_pin.rs`; it deliberately does not depend on
 `mlxcel-core`, so `cargo test -p mlxcel-mlx-pin` runs in seconds instead of
-triggering an MLX C++ build. `mlxcel-model-spec` is the other MLX-free leaf: the
-backend-neutral model facts (config readers, HF defaults, quantization mode
-names, the shard-name rule) that `mlxcel-core`, the root crate and `mlxcel-xla`
-all read (#4203).
+triggering an MLX C++ build. There are two more MLX-free leaves:
+`mlxcel-model-spec`, the backend-neutral model facts (config readers, HF
+defaults, quantization mode names, the shard-name rule) that `mlxcel-core`, the
+root crate and `mlxcel-xla` all read (#4203), and `mlxcel-gguf`, the converter
+behind `mlxcel convert`.
 
 `make verify-test-cuda` (#1048) says `--workspace` for the same reason and
 resolves the same way, with `cuda` in place of `metal,accelerate`. Pulling in
@@ -1806,8 +1807,8 @@ gated on macOS and nowhere else. `mlxcel-mlx-pin` does not depend on
 `mlxcel-core` at all and costs the run seconds.
 
 `make verify-test` also passes `--no-fail-fast`, which matters only now that
-the run covers six members: without it the first failing test binary ends the
-run and hides the other five behind whatever failed first. Cargo still exits
+the run covers seven members: without it the first failing test binary ends the
+run and hides the other six behind whatever failed first. Cargo still exits
 non-zero, so the gate is no weaker for it. `make verify-test-cuda` passes it
 too.
 

@@ -22,6 +22,7 @@ pub(crate) mod chat;
 mod chat_transcript;
 mod cli_server;
 mod cli_turn;
+pub(crate) mod convert;
 pub(crate) mod decide;
 pub(crate) mod detect;
 pub(crate) mod download;
@@ -60,6 +61,7 @@ mod tune_kernels;
 mod tune_serving;
 
 pub(crate) use chat::{ChatOptions, run_chat};
+pub(crate) use convert::{ConvertArgs, run_convert};
 pub(crate) use decide::{DecideArgs, run_decide};
 pub(crate) use detect::run_detect;
 pub(crate) use download::run_download;

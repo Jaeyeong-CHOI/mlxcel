@@ -18,8 +18,9 @@
 //! `llama-server` loads GGUF files: `-m model.gguf`, `-m shard-00001-of-00003.gguf`,
 //! `--model-url https://…/model.gguf`, `--docker-repo ai/gemma3`. mlxcel is an
 //! MLX runtime and loads a SafeTensors checkpoint *directory* (or a HuggingFace
-//! repo id naming one). There is no GGML backend behind it and no GGUF reader,
-//! so none of those references can ever resolve.
+//! repo id naming one). There is no GGML backend behind it, and a GGUF file has
+//! to go through `mlxcel convert` first, so none of those references can ever
+//! resolve.
 //!
 //! Accepting them and failing later is the failure mode this module exists to
 //! remove. A `.gguf` path reaches [`super::resolver::resolve_model_source`]'s
@@ -30,8 +31,8 @@
 //! generic "not a model name" error and no mention of what to pass instead.
 //!
 //! [`ensure_mlx_model_reference`] runs *before* every resolution step, so the
-//! diagnostic names the requested value, the reason (mlxcel has no GGUF/GGML
-//! backend), and a concrete MLX replacement for that exact reference. It is
+//! diagnostic names the requested value, the reason (mlxcel does not load
+//! GGUF), and what to do with that exact reference. It is
 //! wired into the shared resolver, so `mlxcel generate`, `mlxcel chat`,
 //! `mlxcel serve` and `mlxcel-server` all reject identically.
 //!
@@ -267,20 +268,26 @@ fn unsupported_reference_error(value: &str, kind: UnsupportedModelReference) -> 
     let example = mlx_replacement_example(value, kind);
     let value = redact_url_userinfo(value);
     match kind {
-        UnsupportedModelReference::Gguf => anyhow!(
-            "'{value}' is a GGUF file. mlxcel is an MLX runtime with no GGML \
-             backend and no GGUF reader, so it cannot load one; it loads an MLX \
-             SafeTensors checkpoint directory or the HuggingFace repo id of one.\n\
-             Use an MLX build of the same model, for example:\n  {example}\n\
-             See {guide}"
-        ),
+        UnsupportedModelReference::Gguf => {
+            let output = gguf_model_basename(&value).unwrap_or_else(|| "converted".to_owned());
+            anyhow!(
+                "'{value}' is a GGUF file. mlxcel is an MLX runtime and cannot load \
+                 one directly; it loads an MLX SafeTensors checkpoint directory or \
+                 the HuggingFace repo id of one.\n\
+                 Convert the file first:\n  \
+                 mlxcel convert -m {value} -o {output}\n\
+                 or use an MLX build of the same model, for example:\n  {example}\n\
+                 See {guide}"
+            )
+        }
         UnsupportedModelReference::GgufSplit => anyhow!(
             "'{value}' is one shard of a split GGUF file. mlxcel is an MLX \
-             runtime with no GGML backend and no GGUF reader, and it does not \
-             reassemble GGUF splits; it loads an MLX SafeTensors checkpoint \
-             directory (whose shards are described by \
+             runtime and does not reassemble GGUF splits; it loads an MLX \
+             SafeTensors checkpoint directory (whose shards are described by \
              `model.safetensors.index.json`) or the HuggingFace repo id of one.\n\
-             Use an MLX build of the same model, for example:\n  {example}\n\
+             Join the shards with `llama-gguf-split --merge` and convert the \
+             result with `mlxcel convert`, or use an MLX build of the same model, \
+             for example:\n  {example}\n\
              See {guide}"
         ),
         UnsupportedModelReference::HuggingFaceUrl => anyhow!(
@@ -288,8 +295,8 @@ fn unsupported_reference_error(value: &str, kind: UnsupportedModelReference) -> 
              arbitrary URLs; it takes the repo id itself and resolves it through \
              the mlxcel model store and the HuggingFace cache.\n\
              Pass the repo id instead, for example:\n  {example}\n\
-             The repository must be an MLX SafeTensors build; GGUF repositories \
-             cannot be loaded."
+             The repository must be an MLX SafeTensors build. A file from a GGUF \
+             repository has to be downloaded and converted with `mlxcel convert`."
         ),
         UnsupportedModelReference::Url => anyhow!(
             "'{value}' is a URL. mlxcel does not download models from arbitrary \

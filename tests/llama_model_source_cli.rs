@@ -304,8 +304,9 @@ fn always_rejected_model_source_flags_are_hidden_from_help() {
 
 #[test]
 fn help_never_presents_gguf_as_something_mlxcel_loads() {
-    // mlxcel has no GGUF reader, so the operator-facing help must not imply
-    // one. GGUF may still be *named*, but only where the surrounding text says
+    // The servers do not load GGUF files (`mlxcel convert` turns one into a
+    // checkpoint), so the operator-facing help must not imply that they do.
+    // GGUF may still be *named*, but only where the surrounding text says
     // it is rejected or unsupported; that is what makes the boundary
     // discoverable instead of a surprise at startup.
     for (bin, lead) in ENTRY_POINTS {

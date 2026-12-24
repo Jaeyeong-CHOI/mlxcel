@@ -38,12 +38,23 @@ mlxcel run "$model" -p "What is the capital of France?" -n 512
 
 ## If you only found GGUF
 
-mlxcel cannot read, convert or reassemble GGUF files. Look for the same
-model, size and instruction-tuning variant in [mlx-community](https://huggingface.co/mlx-community)
-or the publisher's MLX exports. If no export exists, check whether
+mlxcel does not load GGUF files directly, but it can convert one into an MLX
+checkpoint without needing anything else:
+
+```bash
+mlxcel convert -m Qwen3-0.6B-Q5_K_M.gguf -o ./qwen3-mlx
+mlxcel run ./qwen3-mlx
+```
+
+This works for dense Llama, Mistral, Qwen2 and Qwen3 text models in the common
+quantizations. See [`mlxcel convert`](cli.md#mlxcel-convert) for what is
+supported and how the weights are carried over.
+
+For any other model, look for the same model, size and instruction-tuning
+variant in [mlx-community](https://huggingface.co/mlx-community) or the
+publisher's MLX exports. If no export exists, check whether
 [MLX-LM](https://github.com/ml-explore/mlx-lm) supports the original text
-model. On a machine with MLX-LM installed, convert the **original** weights,
-not the GGUF file:
+model. On a machine with MLX-LM installed, convert the original weights:
 
 ```bash
 mlx_lm.convert --hf-path Qwen/Qwen3-0.6B --mlx-path ./qwen3-mlx -q --q-bits 4
