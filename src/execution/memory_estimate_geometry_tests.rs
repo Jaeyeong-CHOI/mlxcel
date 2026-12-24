@@ -166,6 +166,45 @@ fn ring_sliding_layers_are_reserved_outside_the_pool() {
 }
 
 #[test]
+fn slab_budget_keeps_partial_block_bytes_and_charges_workspace_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_llama_config(tmp.path());
+    let workspace = paged_v2_workspace_reserve_bytes(tmp.path(), 32, 1);
+    let pool = 131_072 * 100 + 17;
+    let directive = PagedBudgetDirective::Bytes(workspace + pool);
+    let limit =
+        |directive, plan| paged_pool_budget_bytes(tmp.path(), 32, 1, false, directive, plan);
+    assert_eq!(limit(directive, None), Some(pool));
+    assert_eq!(
+        resolve_paged_block_budget(tmp.path(), 32, BLOCK, 1, false, directive),
+        Some(100)
+    );
+    // The CUDA startup plan can be tighter than the operator's cap. Its
+    // physical pool limit already excludes the workspace.
+    assert_eq!(limit(directive, Some(pool / 2)), Some(pool / 2));
+    assert_eq!(limit(PagedBudgetDirective::Auto, Some(pool)), Some(pool));
+    assert_eq!(limit(PagedBudgetDirective::Disabled, None), None);
+}
+
+#[test]
+fn slab_block_costs_preserve_layer_indices_and_exclude_dense_storage() {
+    let geometry = [
+        PagedLayerGeometry::sliding(1024, 16, 256).outside_pool(),
+        PagedLayerGeometry::full(4, 512),
+        PagedLayerGeometry::no_storage(),
+        PagedLayerGeometry::sliding(1024, 16, 256),
+    ];
+    assert_eq!(
+        paged_slab_block_bytes(&geometry, BLOCK, false),
+        [0, 32 * 8192, 0, 32 * 16384]
+    );
+    assert_eq!(
+        paged_slab_block_bytes(&geometry, BLOCK, true),
+        [0, 32 * 4096, 0, 32 * 8192]
+    );
+}
+
+#[test]
 fn gemma4_per_block_cost_counts_the_sliding_layers() {
     let tmp = tempfile::tempdir().unwrap();
     let geometry = gemma4_31b(true);

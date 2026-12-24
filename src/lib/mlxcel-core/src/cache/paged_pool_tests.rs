@@ -34,8 +34,8 @@
 //! - `write_prefill` copy-on-write forks a shared partial tail block so two
 //!   sequences' suffixes never corrupt each other or the shared prefix.
 
-use super::KVCacheMode;
 use super::paged::{PagedBlockId, PagedBlockPool, PagedKvLayout, PagedSequenceState};
+use super::{KVCacheMode, PagedSlabBudget};
 
 use crate::dtype;
 use crate::ffi;
@@ -1610,4 +1610,136 @@ fn per_layer_slab_sizes_allocate_and_map_rows_independently() {
     let mut fresh = fresh;
     assert!(fresh.set_layer_slab_blocks(&[4]).is_err());
     assert!(fresh.set_layer_slab_blocks(&[4, 0]).is_err());
+}
+
+// Planned slab byte limits (issue #4314). make_block writes both K and V as
+// f32, regardless of the nominal bytes in fp16_pool's scheduling layout.
+const SLOTS: i32 = 4;
+const ROW_BYTES: u64 = 2 * SLOTS as u64 * H as u64 * D as u64 * size_of::<f32>() as u64;
+
+#[test]
+fn slab_budget_refuses_oversized_first_prefill_before_allocating() {
+    let mut pool = fp16_pool(SLOTS as usize, 1);
+    pool.set_layer_slab_blocks(&[2]).unwrap();
+    pool.set_slab_budget(Some(PagedSlabBudget::new(3 * ROW_BYTES, vec![ROW_BYTES])))
+        .unwrap();
+    let mut state = PagedSequenceState::new(pool.layout());
+
+    // Three rows fit individually, but the first write presizes two whole
+    // slabs. A failed presize must leave even the first slab unallocated.
+    let span = make_block(10.0, 2 * SLOTS + 1);
+    assert!(pool.write_prefill(&mut state, 0, &span, &span).is_err());
+    assert_eq!(pool.slab_count(0), 0);
+    assert_eq!(pool.pool_tensor_bytes(), 0);
+    assert_eq!(pool.pool_grow_events(), 0);
+    pool.release_sequence(&mut state).unwrap();
+    assert_eq!(pool.live_block_count(), 0);
+
+    let fits = make_block(20.0, 2 * SLOTS);
+    pool.write_prefill(&mut state, 0, &fits, &fits).unwrap();
+    assert_eq!(pool.slab_count(0), 1);
+    let (keys, _) = pool.gather_visible(&state, 0).unwrap().unwrap();
+    assert_eq!(flatten_fp32(&keys), flatten_fp32(&fits));
+}
+
+#[test]
+fn slab_budget_reserves_the_unwritten_wider_layer_and_reuses_a_freed_row() {
+    let mut pool = fp16_pool(SLOTS as usize, 2);
+    pool.set_layer_slab_blocks(&[2, 1]).unwrap();
+    // Layer 1 needs twice as many bytes per row. Counting it at layer 0's
+    // rate would let a second slab through (4 + 1 instead of 4 + 2).
+    pool.set_slab_budget(Some(PagedSlabBudget::new(
+        5 * ROW_BYTES,
+        vec![ROW_BYTES, 2 * ROW_BYTES],
+    )))
+    .unwrap();
+    let block = make_block(11.0, SLOTS);
+    let first = pool.acquire_and_write_block(0, &block, &block).unwrap();
+    let second = pool.acquire_and_write_block(0, &block, &block).unwrap();
+    let next = make_block(99.0, SLOTS);
+    assert!(pool.acquire_and_write_block(0, &next, &next).is_err());
+    assert_eq!(pool.live_block_count(), 2);
+    assert_eq!(pool.slab_count(0), 1);
+    assert_eq!(pool.slab_count(1), 0);
+    assert_eq!(pool.pool_grow_events(), 0);
+    assert_eq!(pool.pool_tensor_bytes() as u64, 2 * ROW_BYTES);
+
+    pool.release_block(first).unwrap();
+    let reused = pool.acquire_and_write_block(0, &next, &next).unwrap();
+    assert_eq!(pool.debug_row_of(reused, 0), Some(0));
+    assert_eq!(pool.debug_row_of(second, 0), Some(1));
+    let (keys, _) = pool.read_block_contents(second, 0).unwrap();
+    assert_eq!(
+        flatten_fp32(&keys),
+        flatten_fp32(&make_block_3d(11.0, SLOTS))
+    );
+    let (keys, _) = pool.read_block_contents(reused, 0).unwrap();
+    assert_eq!(
+        flatten_fp32(&keys),
+        flatten_fp32(&make_block_3d(99.0, SLOTS))
+    );
+
+    let wide = ffi::zeros(&[1, 2 * H, SLOTS, D], dtype::FLOAT32);
+    pool.acquire_and_write_block(1, &wide, &wide).unwrap();
+    assert_eq!(pool.pool_tensor_bytes() as u64, 4 * ROW_BYTES);
+}
+
+#[test]
+fn slab_budget_allows_growth_exactly_at_the_byte_limit() {
+    let mut pool = fp16_pool(SLOTS as usize, 2);
+    pool.set_layer_slab_blocks(&[2, 1]).unwrap();
+    pool.set_slab_budget(Some(PagedSlabBudget::new(
+        6 * ROW_BYTES,
+        vec![ROW_BYTES, 2 * ROW_BYTES],
+    )))
+    .unwrap();
+    let span = make_block(10.0, 2 * SLOTS);
+    let mut state = PagedSequenceState::new(pool.layout());
+    pool.write_prefill(&mut state, 0, &span, &span).unwrap();
+    let block = make_block(20.0, SLOTS);
+    pool.write_prefill(&mut state, 0, &block, &block).unwrap();
+    assert_eq!(pool.slab_count(0), 2);
+    assert_eq!(pool.pool_grow_events(), 1);
+    let wide = ffi::zeros(&[1, 2 * H, SLOTS, D], dtype::FLOAT32);
+    pool.write_prefill(&mut state, 1, &wide, &wide).unwrap();
+    assert_eq!(pool.stats().bytes_reserved as u64, 6 * ROW_BYTES);
+    assert!(pool.acquire_and_write_block(1, &wide, &wide).is_err());
+    assert_eq!(pool.slab_count(1), 1);
+    assert_eq!(pool.pool_grow_events(), 1);
+    assert_eq!(pool.pool_tensor_bytes() as u64, 6 * ROW_BYTES);
+}
+
+#[test]
+fn slab_budget_credits_the_evicted_sliding_row_but_keeps_the_rewind_reserve() {
+    use super::{CachePool, LayerStateKind, SequenceStateLayout};
+
+    let layout = PagedKvLayout::uniform(1, SLOTS as usize, ROW_BYTES as usize).unwrap();
+    let mut pool = CachePool::new(1);
+    pool.set_paged_slab_blocks(Some(3)).unwrap();
+    pool.set_paged_slab_budget(Some(PagedSlabBudget::new(3 * ROW_BYTES, vec![ROW_BYTES])))
+        .unwrap();
+    let id = pool
+        .allocate_paged_sliding(
+            &[LayerStateKind::sliding(SLOTS)],
+            Some(SequenceStateLayout::paged_kv_cache(layout)),
+        )
+        .unwrap();
+    pool.layer_state_mut(id).unwrap()[0]
+        .update_and_fetch(make_block(0.0, 12), make_block(0.0, 12))
+        .unwrap();
+
+    // The next append retires two of the three rows. Only the oldest is
+    // reusable, so a two-row append cannot fit but a decode step can.
+    assert!(pool.check_paged_slab_room(&[id], 5).is_err());
+    pool.check_paged_slab_room(&[id], 1).unwrap();
+    let (keys, _) = pool.layer_state_mut(id).unwrap()[0]
+        .update_and_fetch(make_block(120.0, 1), make_block(120.0, 1))
+        .unwrap();
+    // The window now spans the last three prefill tokens and the new token.
+    assert_eq!(flatten_fp32(&keys), flatten_fp32(&make_block(90.0, SLOTS)));
+    let state = pool.get_paged_state(id).unwrap();
+    let blocks = pool.paged_pool_ref().unwrap();
+    let tail = *state.layers[0].block_ids.last().unwrap();
+    assert_eq!(blocks.debug_row_of(tail, 0), Some(0));
+    assert_eq!(blocks.pool_tensor_bytes() as u64, 3 * ROW_BYTES);
 }

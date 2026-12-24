@@ -113,6 +113,10 @@ pub(super) fn tiny_f16_llama() -> crate::models::Llama3Model {
 /// A scheduler shaped like the default batching server, with an empty
 /// prompt cache and no external tier.
 pub(super) fn local_scheduler() -> BatchScheduler {
+    local_scheduler_for(LoadedModel::Llama(tiny_f16_llama()))
+}
+
+fn local_scheduler_for(model: LoadedModel) -> BatchScheduler {
     let (_tx, rx) = mpsc::channel();
     // APC on, as the serve binaries default it, so a local hit may stop at a
     // block boundary inside a stored entry.
@@ -126,7 +130,7 @@ pub(super) fn local_scheduler() -> BatchScheduler {
         ),
     ));
     let sched = BatchScheduler::with_config(
-        LoadedModel::Llama(tiny_f16_llama()),
+        model,
         MlxcelTokenizer::stub(),
         Vec::new(),
         rx,
@@ -381,5 +385,7 @@ pub(super) fn cold(prompt: &[i32], max_tokens: usize) -> (GenerationResult, usiz
 mod fault_tests;
 #[path = "external_prefix_restore_tests.rs"]
 mod restore_tests;
+#[path = "slab_budget_tests.rs"]
+mod slab_budget_tests;
 #[path = "external_prefix_store_fault_tests.rs"]
 mod store_fault_tests;
