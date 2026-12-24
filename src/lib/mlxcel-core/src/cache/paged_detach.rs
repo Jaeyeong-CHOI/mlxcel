@@ -24,7 +24,7 @@
 //!
 //! Detach captures **both** halves so adopt can produce a byte-for-byte
 //! equivalent sequence, and pins every physical block referenced by the
-//! sequence via a refcount bump on the shared [`PagedBlockPool`]. The block
+//! sequence via a refcount bump on the shared [`super::PagedBlockPool`]. The block
 //! pool therefore refuses to recycle any block referenced by a live detached
 //! set, which is what makes shared-prefix adoption safe across sequences.
 //!
@@ -58,9 +58,7 @@ use crate::ffi::MlxArray;
 
 use super::LayerState;
 use super::detach::{DetachedHandle, DetachedKVCache};
-use super::paged::{
-    PagedBlockId, PagedBlockPool, PagedKvLayout, PagedLayerState, PagedSequenceState,
-};
+use super::paged::{PagedBlockId, PagedKvLayout, PagedLayerState, PagedSequenceState};
 use super::{CachePool, KVCache, KVCacheMode, SequenceCacheSet, SequenceId, SequenceStateBackend};
 
 /// Inert snapshot of a paged-backend sequence, analogous to
@@ -69,7 +67,7 @@ use super::{CachePool, KVCache, KVCacheMode, SequenceCacheSet, SequenceId, Seque
 /// Owns every piece of state required to reconstruct the sequence later:
 /// per-layer dense `KVCache` handles, the full paged block table, the layout
 /// the block pool was built with, and a refcount pin on each physical block
-/// reachable from the block table (so the shared [`PagedBlockPool`] cannot
+/// reachable from the block table (so the shared [`super::PagedBlockPool`] cannot
 /// recycle any of them while this set is alive).
 ///
 /// Paged sets deliberately do not expose raw public fields the way the dense
@@ -103,7 +101,7 @@ pub struct DetachedPagedCacheSet {
     /// accurately without borrowing the pool (issue #3256).
     pub(super) real_layer_block_bytes: Vec<usize>,
     /// Per-page Turbo4 sidecar tensors lifted out of the originating
-    /// [`PagedBlockPool`] at detach time. Keyed by `PagedBlockId`. Empty for
+    /// [`super::PagedBlockPool`] at detach time. Keyed by `PagedBlockId`. Empty for
     /// `Fp16`/`Int8` cache modes; on adopt the entries are reinstalled into
     /// the active pool so quantization state survives the round-trip
     /// bit-identically.
@@ -571,7 +569,7 @@ impl CachePool {
     /// from `make_caches()`), so this refuses only the shadow case.
     ///
     /// Every physical block referenced by an accepted sequence has its
-    /// refcount incremented so the shared [`PagedBlockPool`] will not recycle
+    /// refcount incremented so the shared [`super::PagedBlockPool`] will not recycle
     /// any of them while the detached set is alive — the set is responsible
     /// for releasing those pins on adopt or explicit release.
     ///
@@ -1538,10 +1536,7 @@ impl CachePool {
             }
             return Ok(());
         }
-        let mut pool = PagedBlockPool::new(layout.clone());
-        pool.set_swa_full(self.swa_full);
-        self.paged_pool = Some(Rc::new(RefCell::new(pool)));
-        Ok(())
+        self.ensure_paged_pool(layout)
     }
 }
 

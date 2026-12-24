@@ -187,7 +187,7 @@ pub use layer_state_request::{
 pub use paged::trace::PagedDecodeTrace;
 pub use paged::{
     GatheredKv, POOL_SLAB_BLOCKS, PagedBlockId, PagedBlockPool, PagedCacheStats, PagedKvLayout,
-    PagedLayerState, PagedSequenceState, REWIND_RESERVE_BLOCKS,
+    PagedLayerState, PagedSequenceState, PagedSlabBudget, REWIND_RESERVE_BLOCKS,
 };
 pub use paged::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
 pub use paged_batch_decode::{
@@ -7176,6 +7176,7 @@ pub struct CachePool {
     /// to a live pool in [`CachePool::set_paged_block_budget`]). `None` =
     /// unbounded (the default).
     paged_block_budget: Option<usize>,
+    paged_slab_budget: Option<PagedSlabBudget>,
     /// Paged slab size (physical block rows per pool slab tensor) remembered
     /// across lazy pool creation, exactly like [`Self::paged_block_budget`].
     /// `None` leaves [`PagedBlockPool`] on its default, which is the pre-#899
@@ -7205,6 +7206,7 @@ impl CachePool {
             paged_pool: None,
             detached: HashMap::new(),
             paged_block_budget: None,
+            paged_slab_budget: None,
             paged_slab_blocks: None,
             paged_layer_slab_blocks: None,
             swa_full: false,
@@ -8255,6 +8257,7 @@ impl CachePool {
         // Apply the budget remembered before the pool existed (set via
         // `set_paged_block_budget` before the first paged allocation).
         pool.set_block_budget(self.paged_block_budget);
+        pool.set_slab_budget(self.paged_slab_budget.clone())?;
         // Same for the slab size (#899). It must be applied before the first
         // write, which is exactly here: the pool has no storage yet.
         if let Some(slab_blocks) = self.paged_slab_blocks {

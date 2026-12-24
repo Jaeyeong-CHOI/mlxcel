@@ -21,6 +21,10 @@ use crate::ffi::MlxArray;
 
 use super::KVCacheMode;
 
+#[path = "paged_slab_budget.rs"]
+mod slab_budget;
+pub use slab_budget::PagedSlabBudget;
+
 /// Opaque identifier for one physical paged-KV block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PagedBlockId(u64);
@@ -602,6 +606,7 @@ pub struct PagedBlockPool {
     /// evicts against; the scheduler sets it from the configured / estimated KV
     /// byte budget divided by the per-block byte size.
     block_budget: Option<usize>,
+    slab_budget: Option<PagedSlabBudget>,
     /// Number of growth episodes (an [`Self::ensure_layer_capacity`] call
     /// that appended at least one slab) since construction. With chunked
     /// slabs (#235) growth never copies; the counter remains so tests can pin
@@ -825,6 +830,7 @@ impl PagedBlockPool {
             prefill_pairs_cache: Vec::new(),
             next_row: vec![0; num_layers],
             block_budget: None,
+            slab_budget: None,
             grow_events: 0,
             block_epoch: 0,
             decode_v2_cache: crate::paged_v2::PagedDecodeV2Cache::new(),
@@ -1658,7 +1664,7 @@ impl PagedBlockPool {
             }
             None => {
                 let initial = self.layer_slab_blocks(layer_idx);
-                self.create_layer_pool(layer_idx, initial, n_kv_heads, head_dim, k_dtype);
+                self.create_layer_pool(layer_idx, initial, n_kv_heads, head_dim, k_dtype)?;
             }
         }
 
@@ -1727,8 +1733,13 @@ impl PagedBlockPool {
         n_kv_heads: i32,
         head_dim: i32,
         dtype: i32,
-    ) {
+    ) -> Result<(), String> {
         debug_assert!(self.pool_meta[layer_idx].is_none());
+        self.check_slab_allocation(
+            layer_idx,
+            min_capacity_blocks,
+            Some((n_kv_heads, head_dim, dtype)),
+        )?;
         let per_slab = self.layer_slab_blocks(layer_idx);
         let slabs = min_capacity_blocks.div_ceil(per_slab).max(1);
         let block_size = self.layout.block_size as i32;
@@ -1743,6 +1754,7 @@ impl PagedBlockPool {
             dtype,
             capacity_blocks: slabs * per_slab,
         });
+        Ok(())
     }
 
     /// Write a whole prefill's worth of K/V for one layer into the pool.
@@ -2124,10 +2136,7 @@ impl PagedBlockPool {
         match self.pool_meta[layer_idx] {
             Some(meta) if target <= meta.capacity_blocks => Ok(()),
             Some(_) => self.ensure_layer_capacity(layer_idx, target),
-            None => {
-                self.create_layer_pool(layer_idx, target, n_kv_heads, head_dim, dtype);
-                Ok(())
-            }
+            None => self.create_layer_pool(layer_idx, target, n_kv_heads, head_dim, dtype),
         }
     }
 
@@ -2175,7 +2184,10 @@ impl PagedBlockPool {
         let v_slab = slab(&self.pool_v[layer_idx][slab_i]);
 
         let fresh = self.acquire_block(layer_idx)?;
-        self.write_block(fresh, layer_idx, 0, &k_slab, &v_slab)?;
+        if let Err(err) = self.write_block(fresh, layer_idx, 0, &k_slab, &v_slab) {
+            self.release_block(fresh)?;
+            return Err(err);
+        }
         // Drop this sequence's reference to the shared original; the sibling
         // that still owns it keeps it alive.
         self.release_block(src_block_id)?;
@@ -3029,17 +3041,11 @@ impl PagedBlockPool {
             Some(row) => row,
             None => {
                 let row = self.next_row[layer_idx];
+                self.ensure_layer_capacity(layer_idx, row + 1)?;
                 self.next_row[layer_idx] += 1;
                 row
             }
         };
-        if row
-            >= self.pool_meta[layer_idx]
-                .map(|m| m.capacity_blocks)
-                .unwrap_or(0)
-        {
-            self.ensure_layer_capacity(layer_idx, row + 1)?;
-        }
         self.block_rows[layer_idx].insert(block_id, row);
         // A block that previously had no row now has one, so any cached CSR
         // page table built before this point may name a different row (#899).
@@ -3066,10 +3072,11 @@ impl PagedBlockPool {
             return Ok(());
         }
         let per_slab = self.layer_slab_blocks(layer_idx);
+        self.check_slab_allocation(layer_idx, min_capacity, None)?;
         let target_slabs = min_capacity.div_ceil(per_slab);
         let block_size = self.layout.block_size as i32;
         let shape = [per_slab as i32, block_size, meta.n_kv_heads, meta.head_dim];
-        if self.planned_slabs && !self.slab_miss_logged[layer_idx] {
+        if (self.planned_slabs || self.slab_budget.is_some()) && !self.slab_miss_logged[layer_idx] {
             // The startup plan sized this layer's slab for the configured
             // batch and context (issue #3664); outgrowing it means the plan
             // under-counted something (an over-long sequence, retained prompt

@@ -108,6 +108,9 @@ impl<M: LanguageModel> Engine<M> {
     /// `BatchScheduler::run_next_prompt_cache_warmup` (the server, which
     /// `mlxcel run` and chat also run on).
     pub fn prefill(&mut self, step: &PrefillStep<'_>) -> Result<PrefillOutcome, EngineError> {
+        self.pool
+            .check_paged_forward(&[step.seq_id], step.input)
+            .map_err(EngineError::Forward)?;
         let request = LayerStateForward::tokens(step.input)
             .with_embeddings(step.embeddings)
             .with_mask(step.mask)
@@ -171,6 +174,9 @@ impl<M: LanguageModel> Engine<M> {
     ///
     /// Used by: `DirectEngine::loglikelihoods`.
     pub fn score(&mut self, step: &PrefillStep<'_>) -> Result<PrefillOutcome, EngineError> {
+        self.pool
+            .check_paged_forward(&[step.seq_id], step.input)
+            .map_err(EngineError::Forward)?;
         let request = LayerStateForward::tokens(step.input)
             .with_embeddings(step.embeddings)
             .with_mask(step.mask);
@@ -228,6 +234,10 @@ impl<M: LanguageModel> Engine<M> {
         mask: Option<&MlxArray>,
         row_last_pos: Option<&[usize]>,
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
+        // Batch errors allow the scheduler to retry the rows individually.
+        self.pool
+            .check_paged_forward(seq_ids, input)
+            .map_err(EngineError::Batch)?;
         if let Some(result) = self.forward_layer_state_rows(
             seq_ids,
             LayerStateForward::tokens(input)

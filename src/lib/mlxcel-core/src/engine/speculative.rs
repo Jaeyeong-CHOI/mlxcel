@@ -58,6 +58,9 @@ impl<M: LanguageModel> Engine<M> {
         id: SequenceId,
         input: &MlxArray,
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
+        self.pool
+            .check_paged_forward(&[id], input)
+            .map_err(EngineError::Forward)?;
         let logits = {
             let _speculative = DecodeLookaheadAppendScope::enter();
             let _decode_rows = DecodeRowsScope::enter(input);

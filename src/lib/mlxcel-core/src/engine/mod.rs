@@ -597,6 +597,9 @@ impl<M: LanguageModel> Engine<M> {
     }
 
     fn forward_rows(&mut self, batch: &StepBatch<'_>) -> Result<UniquePtr<MlxArray>, EngineError> {
+        self.pool
+            .check_paged_forward(batch.seq_ids, batch.input)
+            .map_err(EngineError::Forward)?;
         match batch.seq_ids {
             [] => Err(EngineError::Batch("empty step batch".to_string())),
             // A decode-graph step (issue #3668) runs a single row through

@@ -1573,13 +1573,32 @@ pub fn resolve_paged_block_budget(
     kv_dtype_int8: bool,
     directive: PagedBudgetDirective,
 ) -> Option<usize> {
-    let per_block = paged_block_bytes(model_dir, num_layers, block_size, kv_dtype_int8)?;
-    let budget_bytes = match directive {
-        // Explicit opt-out: no cap, leave the pool unbounded (mirrors the
-        // absent flag / the pre-default behaviour).
-        PagedBudgetDirective::Disabled => return None,
-        PagedBudgetDirective::Bytes(bytes) => bytes,
-        PagedBudgetDirective::Auto => {
+    resolve_paged_block_budget_with_geometry(
+        model_dir,
+        num_layers,
+        block_size,
+        batch,
+        kv_dtype_int8,
+        directive,
+        None,
+    )
+}
+
+/// Physical pool limit before rounding to a whole number of average-cost blocks.
+/// A startup plan has already excluded workspace and non-pooled cache storage.
+pub(crate) fn paged_pool_budget_bytes(
+    model_dir: &Path,
+    num_layers: usize,
+    batch: u64,
+    kv_dtype_int8: bool,
+    directive: PagedBudgetDirective,
+    planned_pool_bytes: Option<u64>,
+) -> Option<u64> {
+    let budget_bytes = match (directive, planned_pool_bytes) {
+        (PagedBudgetDirective::Disabled, _) => return None,
+        (_, Some(bytes)) => return Some(bytes),
+        (PagedBudgetDirective::Bytes(bytes), None) => bytes,
+        (PagedBudgetDirective::Auto, None) => {
             let est = estimate_total_memory(
                 model_dir,
                 DEFAULT_CTX_LEN,
@@ -1609,8 +1628,7 @@ pub fn resolve_paged_block_budget(
     // yields `Some(0)`, which `resolve_worker_paged_block_budget` maps to "leave
     // the pool unbounded" with a warning naming the reserve.
     let workspace = paged_v2_workspace_reserve_bytes(model_dir, num_layers, batch);
-    let budget_bytes = budget_bytes.saturating_sub(workspace);
-    Some(usize::try_from(budget_bytes / per_block).unwrap_or(usize::MAX))
+    Some(budget_bytes.saturating_sub(workspace))
 }
 
 /// Concurrent v2 launches whose workspaces can be alive at once.
@@ -1813,6 +1831,20 @@ pub fn paged_layer_block_bytes(
         .collect()
 }
 
+/// Physical block costs indexed by model layer. Dense rings and layers with
+/// no storage must keep their indices but never consume the slab budget.
+pub(crate) fn paged_slab_block_bytes(
+    geometry: &[PagedLayerGeometry],
+    block_size: usize,
+    one_byte: bool,
+) -> Vec<u64> {
+    paged_layer_block_bytes(geometry, block_size, one_byte)
+        .into_iter()
+        .zip(geometry)
+        .map(|(bytes, layer)| if layer.in_pool() { bytes } else { 0 })
+        .collect()
+}
+
 /// [`paged_block_bytes`] with optional per-layer geometry (issue #3664).
 ///
 /// With `Some(geometry)` the per-block cost is the mean of the real per-layer
@@ -1864,40 +1896,16 @@ pub fn resolve_paged_block_budget_with_geometry(
     directive: PagedBudgetDirective,
     geometry: Option<&[PagedLayerGeometry]>,
 ) -> Option<usize> {
-    let Some(geometry) = geometry.filter(|g| !g.is_empty()) else {
-        return resolve_paged_block_budget(
-            model_dir,
-            num_layers,
-            block_size,
-            batch,
-            kv_dtype_int8,
-            directive,
-        );
-    };
     let per_block = paged_block_bytes_with_geometry(
         model_dir,
         num_layers,
         block_size,
         kv_dtype_int8,
-        Some(geometry),
+        geometry,
     )?;
-    let budget_bytes = match directive {
-        PagedBudgetDirective::Disabled => return None,
-        PagedBudgetDirective::Bytes(bytes) => bytes,
-        PagedBudgetDirective::Auto => {
-            let est = estimate_total_memory(
-                model_dir,
-                DEFAULT_CTX_LEN,
-                batch.max(1),
-                QuantHint::Default,
-                paged_pool_kv_mode(kv_dtype_int8),
-            );
-            auto_kv_budget_bytes(&est)
-        }
-    };
-    let workspace = paged_v2_workspace_reserve_bytes(model_dir, num_layers, batch);
-    let budget_bytes = budget_bytes.saturating_sub(workspace);
-    Some(usize::try_from(budget_bytes / per_block).unwrap_or(usize::MAX))
+    let bytes =
+        paged_pool_budget_bytes(model_dir, num_layers, batch, kv_dtype_int8, directive, None)?;
+    Some(usize::try_from(bytes / per_block).unwrap_or(usize::MAX))
 }
 
 /// Slab rows a sliding layer keeps beyond its window: the block the window
@@ -2034,12 +2042,10 @@ pub fn paged_slab_bytes(
     block_size: usize,
     kv_dtype_int8: bool,
 ) -> u64 {
-    paged_layer_block_bytes(geometry, block_size, kv_dtype_int8)
+    paged_slab_block_bytes(geometry, block_size, kv_dtype_int8)
         .iter()
         .zip(slabs)
-        .zip(geometry)
-        .filter(|((bytes, _), layer)| **bytes > 0 && layer.in_pool())
-        .map(|((bytes, rows), _)| bytes.saturating_mul(*rows as u64))
+        .map(|(bytes, rows)| bytes.saturating_mul(*rows as u64))
         .sum()
 }
 
