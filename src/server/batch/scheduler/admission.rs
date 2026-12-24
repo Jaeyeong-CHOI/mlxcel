@@ -1020,11 +1020,44 @@ impl BatchScheduler {
             return None;
         }
         // Acquirable blocks minus the admission watermark (issue #2088).
-        if need <= self.paged_prefill_room().unwrap_or(total) {
-            return Some(seq);
+        let mut fits = need <= self.paged_prefill_room().unwrap_or(total)
+            || self.reclaim_paged_blocks(need, seq.priority);
+        let idle = self.active_batch.is_empty() && self.chunked_prefill_seq.is_none();
+        if !fits
+            && idle
+            && self.engine.pool().has_paged_slab_budget()
+            && self.external_prefix_reserved_blocks() == 0
+        {
+            // The head may itself pin a shared prefix. No decode can free its
+            // blocks. Recheck after eviction and drop queued adoptions before
+            // rejecting an impossible suffix instead of retrying it forever.
+            let need = self.prefill_block_need(&seq);
+            fits = super::block_reclaim::reclaim_blocks(self, need, usize::MAX, None, true).fits;
+            if !fits {
+                self.abort_sequence(
+                    seq,
+                    "KV cache budget exhausted by the adopted prefix and its suffix",
+                );
+                return None;
+            }
         }
-        if self.reclaim_paged_blocks(need, seq.priority) {
-            return Some(seq);
+        if fits {
+            if !self.engine.pool().has_paged_slab_budget() {
+                return Some(seq);
+            }
+            // A sliding layer drops old blocks between pieces. Charge only
+            // the first padded forward here and each continuation when run.
+            let plan = self.prefill_plan_for(&seq);
+            let width = plan.pieces().first().map_or(0, |piece| piece.padded_len);
+            match self.reserve_slab_room(&[seq.seq_id], width, idle) {
+                Ok(()) => return Some(seq),
+                Err(reason) if idle => {
+                    // No decode can release a row. Requeueing would spin forever.
+                    self.abort_sequence(seq, &reason);
+                    return None;
+                }
+                Err(_) => {}
+            }
         }
         // Still no room (or no room beyond the watermark): defer to a later
         // tick. Decodes in flight free blocks as their sequences finish, and

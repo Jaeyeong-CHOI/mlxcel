@@ -701,7 +701,12 @@ impl BatchScheduler {
         let width = draft.len() + 1;
         let fits = self
             .available_paged_blocks()
-            .is_none_or(|free| free >= self.engine.pool().paged_blocks_to_append(id, width));
+            .is_none_or(|free| free >= self.engine.pool().paged_blocks_to_append(id, width))
+            && self
+                .engine
+                .pool()
+                .check_paged_slab_room(&[id], width)
+                .is_ok();
         if !fits {
             self.retract_prompt_lookup(&[(id, draft.to_vec())]);
             self.decode_single_step(id);
@@ -840,7 +845,11 @@ impl BatchScheduler {
                 .engine
                 .pool()
                 .paged_blocks_to_append(seq.seq_id, widest)
-        });
+        }) && self
+            .engine
+            .pool()
+            .check_paged_slab_room(&[seq.seq_id], widest)
+            .is_ok();
         if !fits {
             return;
         }

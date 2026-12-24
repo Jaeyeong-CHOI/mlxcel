@@ -151,6 +151,13 @@ impl BatchScheduler {
             };
             self.decode_pad_rows.push(id);
         }
+        if self.engine.pool().has_paged_slab_budget() {
+            let mut ids = seq_ids.to_vec();
+            ids.extend_from_slice(&self.decode_pad_rows[..pad]);
+            if self.engine.pool().check_paged_slab_room(&ids, 1).is_err() {
+                return Vec::new();
+            }
+        }
         #[cfg(test)]
         {
             self.decode_padded_forwards += 1;

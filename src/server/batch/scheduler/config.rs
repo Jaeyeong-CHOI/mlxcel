@@ -689,6 +689,15 @@ impl BatchScheduler {
         self
     }
 
+    /// Bound physical K/V slab allocations independently of logical block
+    /// admission (#4314). Only a worker with a per-layer plan supplies a cap.
+    pub(crate) fn set_paged_slab_budget(
+        &mut self,
+        budget: Option<mlxcel_core::cache::PagedSlabBudget>,
+    ) -> Result<(), String> {
+        self.engine.pool_mut().set_paged_slab_budget(budget)
+    }
+
     /// Hand the scheduler the loaded draft model of a
     /// [`crate::server::SpeculativeDispatch::FullModel`] dispatch (#2757).
     /// The worker loads it on its own thread, next to the target, after

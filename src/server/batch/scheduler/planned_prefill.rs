@@ -276,6 +276,19 @@ impl BatchScheduler {
                 "KV cache budget exhausted: no free blocks in the {total}-block KV cache budget to continue the chunked prefill"
             )));
         }
+        if !continuation && self.engine.pool().has_paged_slab_budget() {
+            let need = self
+                .engine
+                .pool()
+                .paged_blocks_to_append(seq.seq_id, piece.padded_len);
+            if !self.reclaim_chunk_blocks_without_preemption(need) {
+                return Err(PieceFailure::Abort(
+                    "KV cache budget exhausted during padded prefill".into(),
+                ));
+            }
+        }
+        self.reserve_slab_room(&[seq.seq_id], piece.padded_len, true)
+            .map_err(PieceFailure::Abort)?;
         // One line per forward, so two runs of the same prompt can be compared
         // piece by piece: a cached and a cold run agree bit for bit only when
         // they forward the same ranges (#3930).

@@ -401,7 +401,8 @@ impl BatchScheduler {
         if let (Some(head_len), Some(room)) = (
             self.prefill_queue.peek_prompt_len(),
             self.paged_prefill_room(),
-        ) && self.estimate_prefill_blocks(head_len) > room
+        ) && (self.estimate_prefill_blocks(head_len) > room
+            || !self.cold_window_fits_slabs(1, head_len))
         {
             return false;
         }
@@ -413,6 +414,18 @@ impl BatchScheduler {
             Some(head_len) => head_len.saturating_mul(2) <= budget,
             None => false,
         }
+    }
+
+    /// Every row in a padded cohort writes the longest row's width before
+    /// trimming. Stop draining before a new row would grow an unaffordable slab.
+    fn cold_window_fits_slabs(&self, rows: usize, max_len: usize) -> bool {
+        if !self.engine.pool().has_paged_slab_budget() {
+            return true;
+        }
+        let width = self.batched_prefill_padded_len(max_len);
+        let blocks = self.estimate_prefill_blocks(width).saturating_mul(rows);
+        self.paged_prefill_room().is_none_or(|room| blocks <= room)
+            && self.engine.pool().paged_cold_batch_fits(rows, width)
     }
 
     /// Batched prefill: drain up to `max_batch_prefill` requests from the
@@ -480,7 +493,9 @@ impl BatchScheduler {
             if !batched_window_admits(seqs.len(), window_max_len, next_len, budget) {
                 break;
             }
-            if !take_paged_room(&mut paged_room, self.estimate_prefill_blocks(next_len)) {
+            if !self.cold_window_fits_slabs(seqs.len() + 1, window_max_len.max(next_len))
+                || !take_paged_room(&mut paged_room, self.estimate_prefill_blocks(next_len))
+            {
                 break;
             }
             let next_lora = self.prefill_queue.peek_lora_scales().flatten();

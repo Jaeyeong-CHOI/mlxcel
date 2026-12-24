@@ -1088,22 +1088,19 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     );
                 }
                 let planned = startup_memory_plan.flatten();
-                let kv_cache_budget = match planned {
-                    Some(plan) => Some(crate::memory_estimate::PagedBudgetDirective::Bytes(
-                        plan.pool_budget_bytes()
-                            .saturating_add(plan.inputs.workspace_bytes),
-                    )),
-                    None => sched_config.kv_cache_budget,
-                };
-
-                let paged_block_budget = resolve_worker_paged_block_budget(
+                let kv_cache_budget = sched_config.kv_cache_budget;
+                let paged_budget = resolve_worker_paged_block_budget(
                     &model_path,
                     &model,
                     effective_max_batch_size,
                     kv_cache_budget,
                     paged_geometry.as_deref(),
                     pool_one_byte,
+                    planned.map(|plan| plan.pool_budget_bytes()),
                 );
+                let paged_block_budget = paged_budget.map(|(blocks, _)| blocks);
+                let slab_override =
+                    std::env::var_os(crate::memory_estimate::PAGED_SLAB_BLOCKS_ENV).is_some();
 
                 // #899: size the paged pool's slab so a layer's rows stay in one
                 // contiguous buffer, which is what the fused decode kernels
@@ -1130,7 +1127,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     && rocm_slabs::enabled(
                         mlxcel_core::hardware::gpu_backend_kind(),
                         kv_cache_budget,
-                        std::env::var_os(crate::memory_estimate::PAGED_SLAB_BLOCKS_ENV).is_some(),
+                        slab_override,
                         std::env::var("MLXCEL_ROCM_PAGED_SLAB_PLAN").ok().as_deref(),
                     )
                     && let Some(geometry) = paged_geometry
@@ -1176,6 +1173,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 } else {
                     None
                 };
+                let slab_limit = rocm_plan
+                    .as_ref()
+                    .map(|plan| plan.cap)
+                    .or_else(|| paged_budget.map(|(_, bytes)| bytes));
                 let (paged_block_budget, paged_slab_blocks) = if let Some(plan) = rocm_plan {
                     (Some(plan.blocks), Some(plan.slabs))
                 } else {
@@ -1196,6 +1197,20 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         ),
                     )
                 };
+                // A block budget counts average-cost rows. Slab growth needs
+                // the exact remaining bytes and each layer's physical row cost.
+                let paged_slab_budget = slab_limit
+                    .zip(paged_geometry.as_deref())
+                    .filter(|(_, geometry)| {
+                        kv_in_pool
+                            && !slab_override
+                            && paged_slab_blocks.is_some()
+                            && geometry.len() == model.num_layers()
+                            && geometry.len() == pool_layers
+                    })
+                    .map(|(bytes, geometry)| {
+                        worker_slab_budget(&model, geometry, paged_block_size, pool_one_byte, bytes)
+                    });
                 if let Some(blocks) = paged_slab_blocks.as_deref() {
                     tracing::info!(
                         "Paged KV slabs: {} (fused decode serves a layer only while its rows \
@@ -1303,6 +1318,11 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned()),
                 );
+                if let Err(reason) = scheduler.set_paged_slab_budget(paged_slab_budget) {
+                    chat_unavailable.store(true, Ordering::Release);
+                    tracing::error!("could not install the paged KV slab byte budget: {reason}");
+                    return;
+                }
                 scheduler.set_request_memory_worker_path(
                     crate::server::model_provider::request_memory_worker_path_supported(
                         sched_config.pipeline_parallel_runtime.is_some(),
@@ -1689,8 +1709,31 @@ fn run_disaggregated_serving_role(
     true
 }
 
+/// Predict physical row sizes before the first write, including native f32
+/// reference weights. The pool uses the observed storage dtype after that.
+pub(crate) fn worker_slab_budget(
+    model: &LoadedModel,
+    geometry: &[mlxcel_core::cache::PagedLayerGeometry],
+    block_size: usize,
+    one_byte: bool,
+    bytes: u64,
+) -> mlxcel_core::cache::PagedSlabBudget {
+    let mut costs = crate::memory_estimate::paged_slab_block_bytes(geometry, block_size, one_byte);
+    if !one_byte
+        && model.embed_tokens_module().is_some_and(|table| {
+            !table.is_quantized()
+                && mlxcel_core::array_dtype(table.weight()) == mlxcel_core::dtype::FLOAT32
+        })
+    {
+        for cost in &mut costs {
+            *cost = cost.saturating_mul(2);
+        }
+    }
+    mlxcel_core::cache::PagedSlabBudget::new(bytes, costs)
+}
+
 /// Resolve the operator's `--kv-cache-budget` directive into a concrete paged
-/// KV block count for this worker's scheduler pool (epic #116 #122 b3).
+/// KV block count and the pool's exact byte limit before block rounding.
 ///
 /// Returns `None` (leave the pool unbounded) when the flag is unset, the model
 /// geometry is unavailable, or the budget rounds below one block — in the last
@@ -1706,7 +1749,8 @@ fn resolve_worker_paged_block_budget(
     directive: Option<crate::memory_estimate::PagedBudgetDirective>,
     geometry: Option<&[mlxcel_core::cache::PagedLayerGeometry]>,
     pool_one_byte: bool,
-) -> Option<usize> {
+    planned_pool_bytes: Option<u64>,
+) -> Option<(usize, u64)> {
     let directive = directive?;
     // Explicit opt-out: leave the pool unbounded without the "geometry
     // unavailable" warning path (#628 default budget guard escape hatch).
@@ -1722,22 +1766,35 @@ fn resolve_worker_paged_block_budget(
     // The paged pool stores Fp16, or FP8 E4M3 (one byte) under #3666;
     // Int8 / Turbo sequences keep dense caches and ignore the budget, so the
     // per-block cost is computed at the pool's own width.
-    let blocks = crate::memory_estimate::resolve_paged_block_budget_with_geometry(
+    let per_block = crate::memory_estimate::paged_block_bytes_with_geometry(
         model_path,
         num_layers,
         block_size,
-        batch.max(1) as u64,
         pool_one_byte,
-        directive,
         geometry,
     );
-    match blocks {
-        Some(n) if n > 0 => {
+    let budget = per_block.and_then(|per_block| {
+        let bytes = crate::memory_estimate::paged_pool_budget_bytes(
+            model_path,
+            num_layers,
+            batch.max(1) as u64,
+            pool_one_byte,
+            directive,
+            planned_pool_bytes,
+        )?;
+        Some((
+            usize::try_from(bytes / per_block).unwrap_or(usize::MAX),
+            bytes,
+        ))
+    });
+    match budget {
+        Some((n, bytes)) if n > 0 => {
             tracing::info!(
+                pool_budget_bytes = bytes,
                 "Paged KV block budget: {n} blocks ({num_layers} layers, \
                  {block_size}-token blocks)"
             );
-            Some(n)
+            Some((n, bytes))
         }
         Some(_) => {
             // #1091: the two directives reach zero blocks for different reasons
@@ -1758,9 +1815,6 @@ fn resolve_worker_paged_block_budget(
                         model_path,
                         num_layers,
                         batch.max(1) as u64,
-                    );
-                    let per_block = crate::memory_estimate::paged_block_bytes_with_geometry(
-                        model_path, num_layers, block_size, false, geometry,
                     );
                     // Unreachable in practice: `resolve_paged_block_budget`
                     // returns `None`, not `Some(0)`, when the per-block cost is

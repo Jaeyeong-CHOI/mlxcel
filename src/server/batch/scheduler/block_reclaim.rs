@@ -132,7 +132,20 @@ pub(super) fn reclaim_blocks<R: PagedBlockReclaimer + ?Sized>(
     preempt_below: Option<RequestPriority>,
     drop_queued: bool,
 ) -> ReclaimOutcome {
-    let room = |r: &R| r.free_blocks().is_none_or(|free| free >= need);
+    reclaim_until(r, preempt_floor, preempt_below, drop_queued, |r| {
+        r.free_blocks().is_none_or(|free| free >= need)
+    })
+}
+
+/// Both logical block IDs and physical slab bytes use the same reclaim order.
+/// Recheck after each release since a free row only helps its own layer.
+fn reclaim_until<R: PagedBlockReclaimer + ?Sized>(
+    r: &mut R,
+    preempt_floor: usize,
+    preempt_below: Option<RequestPriority>,
+    drop_queued: bool,
+    room: impl Fn(&R) -> bool,
+) -> ReclaimOutcome {
     let mut outcome = ReclaimOutcome::default();
     // 0. Release blocks nothing needs (decode pad rows, #3667). Every loop
     //    below rechecks the room, so this may leave nothing else to do.
@@ -381,6 +394,58 @@ impl PagedBlockReclaimer for BatchScheduler {
 }
 
 impl BatchScheduler {
+    /// Check the physical charge of actual per-layer writes in addition to
+    /// logical block IDs. A cold prefix or an unused padding row can hold the
+    /// only reusable row on a layer with no room for a second slab.
+    pub(super) fn reserve_slab_room(
+        &mut self,
+        ids: &[SequenceId],
+        width: usize,
+        drop_queued: bool,
+    ) -> Result<(), String> {
+        let fits = |s: &Self| s.engine.pool().check_paged_slab_room(ids, width);
+        if fits(self).is_ok() {
+            return Ok(());
+        }
+        self.discard_lookahead();
+        reclaim_until(self, usize::MAX, None, drop_queued, |s| fits(s).is_ok());
+        fits(self)
+    }
+
+    /// On physical pressure, let rows that fit make progress first. If no
+    /// row can run, preempt one using the usual priority policy and retry.
+    /// Only a row that cannot grow on its own should get a budget error.
+    fn fit_decode_slabs(&mut self, mut ids: Vec<SequenceId>) -> Vec<SequenceId> {
+        while let Err(reason) = self.reserve_slab_room(&ids, 1, true) {
+            let mut run = Vec::with_capacity(ids.len());
+            for &id in &ids {
+                run.push(id);
+                if self.engine.pool().check_paged_slab_room(&run, 1).is_err() {
+                    run.pop();
+                }
+            }
+            if !run.is_empty()
+                || ids.len() < self.active_batch.len()
+                || self.chunked_prefill_seq.is_some()
+            {
+                return run;
+            }
+            if ids.len() > 1 && self.preempt_one(None) {
+                ids.retain(|&id| self.is_active(id));
+                continue;
+            }
+            if let Some(&id) = ids.last() {
+                Self::abort_sequence_with_error(
+                    self.active_batch.get_mut(id),
+                    "KV cache budget exhausted",
+                    &reason,
+                );
+            }
+            return run;
+        }
+        ids
+    }
+
     /// Blocks the parked chunked prefill still has to write. Its admission
     /// checked the whole prompt against the budget, but the blocks are only
     /// acquired chunk by chunk, so decode growth and later admissions between
@@ -547,7 +612,14 @@ impl BatchScheduler {
         let tokens_per_row = 1;
         let need = decode_block_need(self, seq_ids, tokens_per_row);
         let free_before = self.available_paged_blocks();
-        if free_before.is_none_or(|free| free >= need) {
+        if free_before.is_none_or(|free| free >= need)
+            && (need == 0
+                || self
+                    .engine
+                    .pool()
+                    .check_paged_slab_room(seq_ids, tokens_per_row)
+                    .is_ok())
+        {
             return None;
         }
         // Under pressure the reclaim loop releases decode pad rows (#3667)
@@ -576,7 +648,7 @@ impl BatchScheduler {
                 &format!("no free block in the {total}-block KV cache budget to continue decoding"),
             );
         }
-        Some(reservation.run)
+        Some(self.fit_decode_slabs(reservation.run))
     }
 
     /// Whether the pool can take the one speculative position a lookahead
@@ -587,6 +659,7 @@ impl BatchScheduler {
     pub(super) fn prime_fits_block_budget(&self, seq_ids: &[SequenceId]) -> bool {
         self.available_paged_blocks()
             .is_none_or(|free| free >= decode_block_need(self, seq_ids, 1))
+            && self.engine.pool().check_paged_slab_room(seq_ids, 1).is_ok()
     }
 }
 

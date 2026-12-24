@@ -86,7 +86,7 @@ pub(super) struct Plan {
     ctx: u64,
     requested: u64,
     allocated: u64,
-    cap: u64,
+    pub(super) cap: u64,
 }
 
 fn slab_cost(
