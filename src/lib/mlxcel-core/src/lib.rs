@@ -5372,6 +5372,7 @@ mod native_env_tests;
 mod affine_qmv_tc_tests;
 
 pub mod attention_budget;
+pub mod declared_quant;
 /// Signed blockwise Hadamard rotation for Prism `prism_hadamard_qwen35` packs.
 pub mod hadamard;
 pub mod layers;

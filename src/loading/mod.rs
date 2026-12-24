@@ -41,7 +41,9 @@ use crate::model_metadata::{
 };
 use crate::models::{self, ModelType, get_model_type, sanitize_config_json};
 use crate::tokenizer::{self, MlxcelTokenizer};
+use mlxcel_core::declared_quant::{self, DeclaredQuantScope};
 use mlxcel_core::weights::WeightMap;
+use mlxcel_model_spec::quant::QuantPlan;
 
 pub(crate) mod config_backed;
 mod materialize;
@@ -999,9 +1001,26 @@ pub fn load_model(model_path: &Path) -> Result<(LoadedModel, MlxcelTokenizer)> {
     with_weight_materialization(|| load_model_unscoped(model_path))
 }
 
+/// Let the layer loaders see the per-module quantization that `config.json`
+/// declares, until the returned scope is dropped.
+///
+/// It only decides whether a layer warns about its layout, so a config that
+/// cannot be read or parsed stages nothing here; loading the model reports it.
+fn stage_declared_quantization(model_dir: &Path) -> DeclaredQuantScope {
+    let plan = mlxcel_core::weights::read_regular_file_bounded(
+        &model_dir.join("config.json"),
+        mlxcel_core::weights::MAX_CONFIG_JSON_BYTES,
+    )
+    .ok()
+    .and_then(|text| parse_model_config::<serde_json::Value>(&text).ok())
+    .and_then(|config| QuantPlan::from_config(&config).ok().flatten());
+    declared_quant::stage(plan)
+}
+
 fn load_model_unscoped(model_path: &Path) -> Result<(LoadedModel, MlxcelTokenizer)> {
     let model_path = resolve_model_dir(model_path);
     let model_path = model_path.as_path();
+    let _declared = stage_declared_quantization(model_path);
     let model_type = get_model_type(model_path)?;
     maybe_disable_cuda_graphs_for_model(model_type);
 
@@ -1147,6 +1166,7 @@ pub fn load_model_with_tensor_parallel(
     // has not been measured on a multi-GPU host.
     let model_path = resolve_model_dir(model_path);
     let model_path = model_path.as_path();
+    let _declared = stage_declared_quantization(model_path);
     let support = validate_supported_runtime(model_path, shard_config.clone(), adapter_path)?;
     maybe_disable_cuda_graphs_for_model(support.summary.model_type);
     let model = match support.summary.model_type {
@@ -1201,6 +1221,7 @@ fn load_model_with_adapter_unscoped(
 ) -> Result<(LoadedModel, MlxcelTokenizer)> {
     let model_path = resolve_model_dir(model_path);
     let model_path = model_path.as_path();
+    let _declared = stage_declared_quantization(model_path);
     // Disable CUDA graphs for Gemma 4 before any weight realisation (issue #688).
     maybe_disable_cuda_graphs_for_model(get_model_type(model_path)?);
     reject_adapter_unsupported_family(model_path)?;
@@ -1245,6 +1266,7 @@ fn load_model_with_adapter_specs_unscoped(
 ) -> Result<(LoadedModel, MlxcelTokenizer)> {
     let model_path = resolve_model_dir(model_path);
     let model_path = model_path.as_path();
+    let _declared = stage_declared_quantization(model_path);
     maybe_disable_cuda_graphs_for_model(get_model_type(model_path)?);
     reject_adapter_unsupported_family(model_path)?;
     let runtime_paths = runtime.into_iter().flat_map(|set| {

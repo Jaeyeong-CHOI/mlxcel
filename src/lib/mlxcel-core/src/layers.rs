@@ -3031,7 +3031,8 @@ pub fn reconcile_quantization_layout(
 /// metadata did not match the tensor shapes. Thin wrapper over the pure
 /// [`reconcile_quantization_layout`] so the linear and embedding loaders
 /// surface the same diagnostic instead of silently overriding the config
-/// (issue #467).
+/// (issue #467). A layout that `config.json` declares for this module is not a
+/// mismatch, even when the caller only knew the top-level pair.
 fn reconcile_quantization_layout_logged(
     weight_shape: &[i32],
     scales_shape: &[i32],
@@ -3045,7 +3046,9 @@ fn reconcile_quantization_layout_logged(
     // Kept out of the pure reconciler, whose shape tests must not depend on
     // the host's backend.
     validate_quantization_mode_for_running_backend(mode).map_err(|e| format!("{prefix}: {e}"))?;
-    if layout.reconciled {
+    if layout.reconciled
+        && !crate::declared_quant::declares(prefix, mode, layout.bits, layout.group_size)
+    {
         tracing::warn!(
             target: "mlxcel::quant",
             prefix,
