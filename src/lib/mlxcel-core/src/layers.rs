@@ -4041,6 +4041,26 @@ fn qkv_packed_widths(
     Some(widths)
 }
 
+/// Whether some of the three q/k/v planes are packed and the others are dense.
+///
+/// A plane that has neither `scales` nor a floating-point weight is a packed
+/// one that lost its scales. Such a triple is broken rather than mixed, so this
+/// is `false` and the caller goes on to the path that reports it.
+///
+/// Used by: [`FusedQKVLinear::from_weights_separate_with_mode`].
+fn qkv_is_partly_quantized(weights: &crate::weights::WeightMap, prefixes: [&str; 3]) -> bool {
+    let is_packed = |prefix: &&str| weights.contains_key(&format!("{prefix}.scales"));
+    let is_dense = |prefix: &&str| {
+        !is_packed(prefix)
+            && weights
+                .get(&format!("{prefix}.weight"))
+                .is_some_and(|weight| crate::dtype::is_float(ffi::array_dtype(weight)))
+    };
+    let packed = prefixes.iter().filter(|p| is_packed(p)).count();
+    let dense = prefixes.iter().filter(|p| is_dense(p)).count();
+    packed > 0 && dense > 0 && packed + dense == prefixes.len()
+}
+
 /// Reconcile the three q/k/v planes' quantization layouts from their own shapes.
 ///
 /// Returns `Some([(bits, group_size); 3])` in q/k/v order when all three planes
@@ -4131,8 +4151,9 @@ fn describe_qkv_plane(packed: QkvPackedWidths, layout: Option<QkvPackedWidths>) 
 pub enum QkvProjection {
     /// One `[q_dim | k_dim | v_dim, hidden_dim]` weight, the common case.
     Fused(UnifiedLinear),
-    /// Three independently packed projections, kept apart because the
-    /// checkpoint stores them at quantization layouts that cannot concatenate.
+    /// Three independent projections, kept apart because the checkpoint stores
+    /// them at quantization layouts that cannot concatenate, or leaves some of
+    /// them dense.
     Split {
         q: UnifiedLinear,
         k: UnifiedLinear,
@@ -4313,6 +4334,36 @@ impl FusedQKVLinear {
 
         let q_scales_key = format!("{}.scales", q_prefix);
         let is_quantized = weights.contains_key(&q_scales_key);
+        let plane_prefixes = [q_prefix.as_str(), k_prefix.as_str(), v_prefix.as_str()];
+
+        // A checkpoint may also quantize only some of the three projections,
+        // such as V next to a float16 Q and K. A packed and a dense plane
+        // concatenate no better than two packed widths do, so each plane is
+        // loaded as what it is. `mode` comes from Q, which may be a dense one,
+        // so every packed plane infers its own.
+        if qkv_is_partly_quantized(weights, plane_prefixes) {
+            tracing::info!(
+                target: "mlxcel::quant",
+                prefix,
+                "partly quantized q/k/v: keeping the three projections separate"
+            );
+            let plane = |prefix| UnifiedLinear::from_weights(weights, prefix, group_size, bits);
+            return Ok(Self {
+                qkv_proj: QkvProjection::Split {
+                    q: plane(&q_prefix)?,
+                    k: plane(&k_prefix)?,
+                    v: plane(&v_prefix)?,
+                },
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                // The planes claimed their own terms in
+                // `UnifiedLinear::from_weights`.
+                lora_q: Vec::new(),
+                lora_k: Vec::new(),
+                lora_v: Vec::new(),
+            });
+        }
 
         let qkv_proj = if is_quantized {
             // Quantized path: concatenate weight, scales, and biases tensors
@@ -4351,8 +4402,6 @@ impl FusedQKVLinear {
             // left open and it is one line to close.
             validate_quantization_params(group_size, bits)
                 .map_err(|e| format!("{q_prefix}: {e}"))?;
-
-            let plane_prefixes = [q_prefix.as_str(), k_prefix.as_str(), v_prefix.as_str()];
 
             // A ModelOpt NVFP4 plane carries its per-tensor `weight_scale_2` as
             // a `{plane}.global_scale` sidecar (repacked in `sanitize.rs`) that
@@ -9421,6 +9470,60 @@ mod tests {
                 "{name} must match its standalone projection"
             );
         }
+    }
+
+    /// Some checkpoints quantize only part of the three projections. Each plane
+    /// keeps the form it was stored in, whichever of them Q is.
+    #[test]
+    fn partly_quantized_qkv_keeps_each_plane_as_it_is() {
+        for dense in [&["q", "k"][..], &["v"], &["k"]] {
+            let mut weights = mixed_4_8_layer();
+            for name in dense {
+                let prefix = format!("l.self_attn.{name}_proj");
+                let bits = if *name == "v" { 8 } else { 4 };
+                let plane = reference_dequantize(&weights, &prefix, bits);
+                weights.insert(
+                    format!("{prefix}.weight"),
+                    ffi::astype(&plane, crate::dtype::FLOAT16),
+                );
+                weights.remove(&format!("{prefix}.scales"));
+                weights.remove(&format!("{prefix}.biases"));
+            }
+            let fused = load_mixed(&weights);
+            let QkvProjection::Split { q, k, v } = &fused.qkv_proj else {
+                panic!("dense {dense:?} next to packed planes cannot be concatenated");
+            };
+            let x = ffi::from_slice_f32(&[0.25; MIXED_IN as usize], &[1, 1, MIXED_IN]);
+            let outputs = fused.forward(&x);
+            for (name, plane, actual) in [
+                ("q", q, &outputs.0),
+                ("k", k, &outputs.1),
+                ("v", v, &outputs.2),
+            ] {
+                let is_dense = plane.as_quantized_weight().is_none();
+                assert_eq!(is_dense, dense.contains(&name), "{name} of dense {dense:?}");
+                let prefix = format!("l.self_attn.{name}_proj");
+                let expected = UnifiedLinear::from_weights(&weights, &prefix, MIXED_GROUP, 4)
+                    .expect("plane loads standalone")
+                    .forward(&x);
+                assert_eq!(plane_max_abs_diff(&expected, actual), 0.0, "{name}");
+            }
+        }
+    }
+
+    /// A packed plane without its scales is a broken checkpoint, not a partly
+    /// quantized one, and still gets the error that names it.
+    #[test]
+    fn a_packed_plane_without_scales_is_not_taken_for_a_dense_one() {
+        let mut weights = mixed_4_8_layer();
+        weights.remove("l.self_attn.k_proj.scales");
+        let loaded =
+            FusedQKVLinear::from_weights_separate(&weights, "l.self_attn", MIXED_GROUP, 4, 2, 1, 4);
+        let error = loaded.err().expect("k_proj has no scales");
+        assert!(
+            error.contains("Scales not found: l.self_attn.k_proj.scales"),
+            "{error}"
+        );
     }
 
     /// The fused-kernel launchers need one packed plane. A split layer has
