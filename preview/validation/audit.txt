@@ -1,0 +1,8 @@
+test convert::tests::audit_a_declared_eos_survives_a_missing_vocabulary ... ok
+test convert::tests::audit_a_negative_rms_epsilon_is_refused ... ok
+test convert::tests::audit_a_rope_base_of_zero_is_refused ... ok
+test convert::tests::audit_a_sliding_window_is_kept_or_refused ... ok
+test convert::tests::audit_a_tokenizer_that_lacks_a_merge_of_the_gguf_is_refused ... ok
+test convert::tests::audit_an_empty_directory_that_appears_meanwhile_is_not_replaced ... ok
+test convert::tests::audit_control_a_sound_model_with_its_own_tokenizer_is_accepted ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 247 filtered out; finished in 2.29s
