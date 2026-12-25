@@ -21,6 +21,7 @@
 //! is an error: a wrong split yields valid token ids that the model was never
 //! trained on, and its answers get worse without any other sign.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -28,6 +29,9 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{Result, malformed, unsupported};
 use crate::reader::GgufFile;
+
+mod extraction;
+pub use extraction::check_added_merges;
 
 /// The way out when a tokenizer cannot be rebuilt.
 pub const HINT: &str = "pass the original model's tokenizer files with --tokenizer";
@@ -251,32 +255,37 @@ impl<'a> Vocab<'a> {
         &self.tokens[id as usize]
     }
 
-    /// Ids of the special tokens. An id outside the vocabulary counts as
-    /// absent, as it does in llama.cpp.
+    /// Ids of the special tokens: the declared ones, and the control tokens
+    /// that are known to end a turn.
     pub fn ids(&self) -> Result<TokenIds> {
-        let id = |name: &str, default: Option<u64>| -> Result<Option<u64>> {
-            let declared = self.gguf.uint(&format!("tokenizer.ggml.{name}_token_id"))?;
-            let in_range = |id: &u64| *id < self.tokens.len() as u64;
-            Ok(declared.filter(in_range).or(default.filter(in_range)))
-        };
-        // SentencePiece files may leave out ids that are at Llama's defaults.
-        let default = |id| self.is_sentencepiece().then_some(id);
-
-        let declared = [id("eos", default(2))?, id("eot", None)?, id("eom", None)?];
+        let rows = self.tokens.len() as u64;
+        let mut ids = TokenIds::declared(self.gguf, rows, self.is_sentencepiece())?;
         let by_text = (0u64..)
             .zip(self.tokens.iter().zip(&self.types))
             .filter_map(|(id, (token, kind))| {
                 (*kind == TokenType::Control && END_OF_GENERATION.contains(&token.as_str()))
                     .then_some(id)
             });
-        let mut seen = BTreeSet::new();
-        let eos = declared.into_iter().flatten().chain(by_text);
-        Ok(TokenIds {
-            bos: id("bos", default(1))?,
-            eos: eos.filter(|&id| seen.insert(id)).collect(),
-            pad: id("padding", None)?,
-            unknown: id("unknown", default(0))?,
-        })
+        let mut seen: BTreeSet<u64> = ids.eos.iter().copied().collect();
+        ids.eos.extend(by_text.filter(|&id| seen.insert(id)));
+        Ok(ids)
+    }
+
+    // Don't assign a fallback role to an ordinary row just because it
+    // happens to be at SentencePiece's default index. Validate that row
+    // before deciding whether to name it in the output configuration.
+    pub fn reconcile_unknown(&self, ids: &mut TokenIds, model: &Value) -> Result<()> {
+        if let Some(id) = ids.unknown
+            && self.is_sentencepiece()
+            && self.gguf.uint("tokenizer.ggml.unknown_token_id")? != Some(id)
+            && self.types[id as usize] != TokenType::Unknown
+            && self.token(id) != "<unk>"
+            && model["unk_token"].is_null()
+            && !(model["vocab"].is_array() && model["unk_id"].as_u64() == Some(id))
+        {
+            ids.unknown = None;
+        }
+        Ok(())
     }
 
     /// Build `tokenizer.json` and `tokenizer_config.json`.
@@ -354,7 +363,7 @@ impl<'a> Vocab<'a> {
             "model": model,
         });
 
-        let mut config = self.config(ids)?;
+        let mut config = self.config(ids, None)?;
         config["add_bos_token"] = adds_bos.into();
         config["add_eos_token"] = adds_eos.into();
         if let Some(template) = self.gguf.str("tokenizer.chat_template")? {
@@ -365,7 +374,10 @@ impl<'a> Vocab<'a> {
 
     /// A `tokenizer_config.json` that names the special tokens. Chat templates
     /// refer to them.
-    pub fn config(&self, ids: &TokenIds) -> Result<Value> {
+    ///
+    /// Use the external spelling after checking the ids. A role can be
+    /// assigned to an ordinary vocabulary entry, not just an added token.
+    pub fn config(&self, ids: &TokenIds, given: Option<&GivenTokens>) -> Result<Value> {
         let mut config = json!({
             "tokenizer_class": "PreTrainedTokenizerFast",
             "clean_up_tokenization_spaces": self.flag("clean_spaces")?.unwrap_or(false),
@@ -376,8 +388,13 @@ impl<'a> Vocab<'a> {
             ("pad_token", ids.pad),
             ("unk_token", ids.unknown),
         ] {
-            if let Some(id) = id {
-                config[key] = self.token(id).into();
+            let Some(id) = id else { continue };
+            let token = match given {
+                None => Some(self.token(id)),
+                Some(given) => given.get(&id).map(|(text, _)| text.as_str()),
+            };
+            if let Some(token) = token {
+                config[key] = token.into();
             }
         }
         Ok(config)
@@ -438,32 +455,32 @@ impl<'a> Vocab<'a> {
 
     /// Refuse the tokenizer of another model: its ids would stand for other
     /// tokens than the weights know, and nothing after this would notice.
-    pub fn check_same(&self, given: &GivenTokens) -> Result<()> {
-        let differ = |id: u64, given: Option<&str>, here: Option<&str>| {
-            let quote = |token: Option<&str>| token.map_or("missing".into(), |t| format!("'{t}'"));
-            unsupported(format!(
-                "the given tokenizer does not match the GGUF: token {id} is {} in it and {} in \
-                 the GGUF",
-                quote(given),
-                quote(here)
-            ))
-        };
+    pub fn check_same(&self, ids: &TokenIds, given: &GivenTokens) -> Result<()> {
         // Exporters write the spaces in some of the added tokens in another way.
-        let bare = |token: &str| token.replace([' ', '▁'], "");
+        let spelling = |token: &str| token.replace('▁', " ");
         for (&id, (token, added)) in given {
             let here = usize::try_from(id).ok().and_then(|id| self.tokens.get(id));
             match here {
-                Some(here) if here == token || (*added && bare(here) == bare(token)) => {}
-                here => return differ(id, Some(token), here.map(String::as_str)),
+                Some(here) if here == token => {}
+                Some(here)
+                    if *added
+                        && (!self.typed
+                            || matches!(
+                                self.types[id as usize],
+                                TokenType::Control | TokenType::UserDefined | TokenType::Unknown
+                            ))
+                        && spelling(here) == spelling(token) => {}
+                here => return differ("token", id, Some(token), here.map(String::as_str)),
             }
         }
-        // Without types there is no telling every kind of padding from tokens.
-        if self.typed {
-            for (id, (token, kind)) in (0..).zip(self.tokens.iter().zip(&self.types)) {
-                let is_used = *kind != TokenType::Unused && !token.is_empty();
-                if is_used && !given.contains_key(&id) {
-                    return differ(id, None, Some(token));
-                }
+        let one_each = [ids.bos, ids.pad, ids.unknown].into_iter().flatten();
+        let roles: BTreeSet<u64> = ids.eos.iter().copied().chain(one_each).collect();
+        for (id, (token, kind)) in (0..).zip(self.tokens.iter().zip(&self.types)) {
+            let is_used = *kind != TokenType::Unused && !token.is_empty();
+            // Without types there is no telling every kind of padding from
+            // tokens, but padding has no role.
+            if !given.contains_key(&id) && ((is_used && self.typed) || roles.contains(&id)) {
+                return differ("token", id, None, Some(token));
             }
         }
         Ok(())
@@ -544,12 +561,11 @@ impl<'a> Vocab<'a> {
         let Some(merges) = merges.filter(|merges| !merges.is_empty()) else {
             return Ok(None);
         };
-        let split = |merge: &String| {
-            let start = merge.chars().next()?.len_utf8();
-            let at = start + merge[start..].find(' ')?;
-            Some((merge[..at].to_owned(), merge[at + 1..].to_owned()))
-        };
-        match merges.iter().map(split).collect() {
+        match merges
+            .iter()
+            .map(|m| split_merge(m).map(|(a, b)| (a.to_owned(), b.to_owned())))
+            .collect()
+        {
             Some(merges) => Ok(Some(merges)),
             None => malformed("tokenizer.ggml.merges holds an entry that is not a pair"),
         }
@@ -726,6 +742,281 @@ impl<'a> Vocab<'a> {
     }
 }
 
+fn split_merge(merge: &str) -> Option<(&str, &str)> {
+    let start = merge.chars().next()?.len_utf8();
+    let at = start + merge[start..].find(' ')?;
+    Some((&merge[..at], &merge[at + 1..]))
+}
+
+fn external_rules(merges: &Value) -> impl Iterator<Item = Result<(&str, &str)>> + Clone {
+    let bad = || crate::error::GgufError::Unsupported("a tokenizer merge is not a pair".into());
+    let strings = merges[0].is_string();
+    merges
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(move |m| !(strings && m.as_str().is_some_and(|s| s.starts_with("#version"))))
+        .map(move |m| {
+            if m.is_string() != strings {
+                return Err(bad());
+            }
+            external_pair(m).ok_or_else(bad)
+        })
+}
+
+fn check_bpe_options(gguf: &GgufFile, model: &Value) -> Result<()> {
+    // A matching rank table is no guarantee that BPE consults it.
+    for key in ["end_of_word_suffix", "continuing_subword_prefix"] {
+        if model[key].as_str().is_some_and(|s| !s.is_empty()) {
+            return unsupported(format!("BPE {key} changes the operands of GGUF merges"));
+        }
+    }
+    if model["dropout"].as_f64().is_some_and(|p| p != 0.0) {
+        return unsupported("BPE dropout can skip GGUF merges");
+    }
+    let ignore_merges = match gguf.str("tokenizer.ggml.model")? {
+        Some("llama") => Some(false),
+        Some("gpt2") => gguf.str("tokenizer.ggml.pre")?.and_then(|name| {
+            PRE_TOKENIZERS
+                .iter()
+                .find(|p| p.names.contains(&name))
+                .map(|p| p.ignore_merges)
+        }),
+        _ => None,
+    };
+    if let Some(expected) = ignore_merges
+        && model["ignore_merges"].as_bool().unwrap_or(false) != expected
+    {
+        return unsupported("the given tokenizer disagrees with GGUF on BPE ignore_merges");
+    }
+    Ok(())
+}
+
+fn merge_pieces<'a>(rules: impl Iterator<Item = (&'a str, &'a str)>) -> BTreeSet<String> {
+    #[cfg(test)]
+    INDEX_BUILDS.with(|n| n.set(n.get() + 1));
+    let mut pieces = BTreeSet::new();
+    for (left, right) in rules {
+        pieces.insert(left.to_owned());
+        pieces.insert(right.to_owned());
+        pieces.insert(format!("{left}{right}"));
+    }
+    pieces
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn external_pair(merge: &Value) -> Option<(&str, &str)> {
+    match merge {
+        Value::String(line) => {
+            let (left, right) = line.split_once(' ')?;
+            (!right.contains(' ')).then_some((left, right))
+        }
+        Value::Array(parts) if parts.len() == 2 => Some((parts[0].as_str()?, parts[1].as_str()?)),
+        _ => None,
+    }
+}
+
+// gguf-py escapes spaces inside a piece as Ġ; other exporters do not.
+fn escaped(piece: &str) -> Cow<'_, str> {
+    if piece.contains(' ') {
+        Cow::Owned(piece.replace(' ', "Ġ"))
+    } else {
+        Cow::Borrowed(piece)
+    }
+}
+
+// If the escaped rule is itself a valid rule, it could select different IDs.
+// Only undo gguf-py's spelling when the vocabulary rules out that reading.
+fn exported_pair<'a>(
+    left: &'a str,
+    right: &'a str,
+    model: &Value,
+    tokens: &BTreeSet<&str>,
+) -> (Cow<'a, str>, Cow<'a, str>) {
+    let (a, b) = (escaped(left), escaped(right));
+    // A GGUF merge result can have moved to the external added tokens,
+    // which are matched before ByteLevel and cannot take part in BPE.
+    if (a != left || b != right)
+        && (valid_merge(model, &a, &b, &mut String::new())
+            || (tokens.contains(a.as_ref())
+                && tokens.contains(b.as_ref())
+                && tokens.contains(format!("{a}{b}").as_str())))
+    {
+        return (Cow::Borrowed(left), Cow::Borrowed(right));
+    }
+    (a, b)
+}
+
+fn valid_merge(model: &Value, left: &str, right: &str, piece: &mut String) -> bool {
+    let vocab = &model["vocab"];
+    let prefix = model["continuing_subword_prefix"]
+        .as_str()
+        .unwrap_or_default()
+        .len();
+    let Some(tail) = right.get(prefix..) else {
+        return false;
+    };
+    piece.clear();
+    piece.push_str(left);
+    piece.push_str(tail);
+    vocab.get(left).is_some() && vocab.get(right).is_some() && vocab.get(piece.as_str()).is_some()
+}
+
+/// Compare pairs, not their space-joined spellings: ["a ", "b"] and
+/// ["a", " b"] are different rules. Check the external BPE vocabulary even
+/// when a SentencePiece file has no stored merges to compare.
+pub fn check_merges(gguf: &GgufFile, model: &Value, given: &GivenTokens) -> Result<()> {
+    let stored = gguf.strings("tokenizer.ggml.merges")?.unwrap_or_default();
+    let bad = || crate::error::GgufError::Unsupported("a tokenizer merge is not a pair".into());
+    let merges = &model["merges"];
+    if model["type"] == "BPE" && !merges.is_array() {
+        return unsupported("the given tokenizer must store BPE merges as an array");
+    }
+    if !merges.is_null() && !merges.is_array() {
+        return Err(bad());
+    }
+    let pairs = external_rules(merges);
+    if !stored.is_empty() {
+        compare_merges(gguf, model, given, stored, pairs.clone())?;
+        check_bpe_options(gguf, model)?;
+    }
+
+    // Reuse one buffer as the fast tokenizer does when building its merge table.
+    let mut piece = String::new();
+    for (i, pair) in pairs.enumerate() {
+        let (left, right) = pair?;
+        if !valid_merge(model, left, right, &mut piece) {
+            return unsupported(format!(
+                "tokenizer merge {i} needs both parts and the result in the base vocabulary"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn compare_merges<'a>(
+    gguf: &GgufFile,
+    model: &Value,
+    given: &GivenTokens,
+    stored: &[String],
+    pairs: impl Iterator<Item = Result<(&'a str, &'a str)>> + Clone,
+) -> Result<()> {
+    let pieces = gguf.strings("tokenizer.ggml.tokens")?.unwrap_or_default();
+    let tokens = std::cell::LazyCell::new(|| {
+        pieces
+            .iter()
+            .map(String::as_str)
+            .chain(given.values().map(|(text, _)| text.as_str()))
+            .collect::<BTreeSet<_>>()
+    });
+    let mut raw = true;
+    let mut encoded = true;
+    let mut count = 0;
+    for (i, pair) in pairs.clone().enumerate() {
+        let (left, right) = pair?;
+        count += 1;
+        let here = stored.get(i).and_then(|s| split_merge(s));
+        raw &= here == Some((left, right));
+        if !left.contains(' ') && !right.contains(' ') {
+            encoded &= here == Some((left, right));
+        } else {
+            let (a, b) = exported_pair(left, right, model, &tokens);
+            encoded &= here == Some((a.as_ref(), b.as_ref()));
+        }
+        if !raw && !encoded {
+            if gguf.str("tokenizer.ggml.model")? == Some("llama")
+                && let Some(scores) = gguf.f32s("tokenizer.ggml.scores")?
+                && !pieces.is_empty()
+                && same_scored_merges(
+                    model,
+                    &tokens,
+                    stored,
+                    pairs.collect::<Result<Vec<_>>>()?,
+                    pieces
+                        .iter()
+                        .take(scores.len())
+                        .map(String::as_str)
+                        .collect(),
+                )?
+            {
+                return Ok(());
+            }
+            return differ(
+                "merge",
+                i as u64,
+                Some(&format!("{left} {right}")),
+                stored.get(i).map(String::as_str),
+            );
+        }
+    }
+    if count < stored.len() {
+        return differ("merge", count as u64, None, Some(&stored[count]));
+    }
+    Ok(())
+}
+
+// Only on a SentencePiece mismatch, allow adjacent decompositions of
+// the same scored piece to trade places. Never reorder competing pieces.
+fn same_scored_merges(
+    model: &Value,
+    tokens: &BTreeSet<&str>,
+    stored: &[String],
+    mut actual: Vec<(&str, &str)>,
+    scored: BTreeSet<&str>,
+) -> Result<bool> {
+    let Some(mut expected) = stored
+        .iter()
+        .map(|s| split_merge(s))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return malformed("tokenizer.ggml.merges holds an entry that is not a pair");
+    };
+    normalize_ties(&mut expected, &scored);
+    normalize_ties(&mut actual, &scored);
+    if actual == expected {
+        return Ok(true);
+    }
+    if !actual
+        .iter()
+        .any(|(a, b)| a.contains(' ') || b.contains(' '))
+    {
+        return Ok(false);
+    }
+    let escaped_pairs: Vec<_> = actual
+        .iter()
+        .map(|(a, b)| exported_pair(a, b, model, tokens))
+        .collect();
+    let mut other: Vec<_> = escaped_pairs
+        .iter()
+        .map(|(a, b)| (a.as_ref(), b.as_ref()))
+        .collect();
+    normalize_ties(&mut other, &scored);
+    Ok(other == expected)
+}
+
+fn normalize_ties(pairs: &mut [(&str, &str)], scored: &BTreeSet<&str>) {
+    for ties in pairs.chunk_by_mut(|a, b| {
+        let piece = format!("{}{}", a.0, a.1);
+        scored.contains(piece.as_str()) && piece == format!("{}{}", b.0, b.1)
+    }) {
+        ties.sort_unstable();
+    }
+}
+
+/// Say where the given tokenizer and the GGUF part ways.
+fn differ(what: &str, id: u64, given: Option<&str>, here: Option<&str>) -> Result<()> {
+    let quote = |text: Option<&str>| text.map_or("missing".into(), |t| format!("'{t}'"));
+    unsupported(format!(
+        "the given tokenizer does not match the GGUF: {what} {id} is {} in it and {} in the GGUF",
+        quote(given),
+        quote(here)
+    ))
+}
+
 /// Whether an exporter made `token` up for a row `id` of the embedding matrix
 /// that has no token: `[PAD151646]`, or the older `<dummy00001>`. Until the
 /// middle of 2024 they were typed like real added tokens.
@@ -747,6 +1038,29 @@ struct Rules {
     merges: Vec<(String, String)>,
     /// Whether BOS is prepended when the metadata does not say.
     add_bos: bool,
+}
+
+/// Refuse a tokenizer that cannot be the model's when the GGUF has no vocabulary
+/// to compare it with: one with ids that the embedding matrix has no row for, or
+/// without a declared special token.
+pub fn check_rows(ids: &TokenIds, given: &GivenTokens, rows: u64) -> Result<()> {
+    let mismatch = "the given tokenizer does not match the GGUF:";
+    if let Some((&id, (token, _))) = given.last_key_value()
+        && id >= rows
+    {
+        return unsupported(format!(
+            "{mismatch} token {id} is '{token}' in it, but the embedding matrix has {rows} rows"
+        ));
+    }
+    let other = [ids.bos, ids.pad, ids.unknown].into_iter().flatten();
+    for id in ids.eos.iter().copied().chain(other) {
+        if !given.contains_key(&id) {
+            return unsupported(format!(
+                "{mismatch} token {id} is missing in it, but the GGUF declares it as a special token"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `generation_config.json`: the token ids, and the sampling settings a model
@@ -775,6 +1089,33 @@ pub fn generation_config(gguf: &GgufFile, ids: &TokenIds) -> Result<Value> {
 }
 
 impl TokenIds {
+    /// The ids that the metadata declares by number. An id that has no row in
+    /// the embedding matrix counts as absent, as it does in llama.cpp.
+    ///
+    /// SentencePiece files may leave out ids that are at Llama's defaults.
+    /// `sentencepiece` fills those in, which takes a vocabulary to justify.
+    pub fn declared(gguf: &GgufFile, rows: u64, sentencepiece: bool) -> Result<Self> {
+        let id = |name: &str, default: Option<u64>| -> Result<Option<u64>> {
+            let declared = gguf.uint(&format!("tokenizer.ggml.{name}_token_id"))?;
+            let in_range = |id: &u64| *id < rows;
+            Ok(declared.filter(in_range).or(default.filter(in_range)))
+        };
+        let default = |id| sentencepiece.then_some(id);
+
+        let eos = [id("eos", default(2))?, id("eot", None)?, id("eom", None)?];
+        let mut seen = BTreeSet::new();
+        Ok(Self {
+            bos: id("bos", default(1))?,
+            eos: eos
+                .into_iter()
+                .flatten()
+                .filter(|&id| seen.insert(id))
+                .collect(),
+            pad: id("padding", None)?,
+            unknown: id("unknown", default(0))?,
+        })
+    }
+
     /// Add the ids under their Hugging Face names.
     pub fn write_to(&self, config: &mut Map<String, Value>) {
         for (key, id) in [("bos_token_id", self.bos), ("pad_token_id", self.pad)] {

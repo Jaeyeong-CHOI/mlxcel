@@ -274,7 +274,7 @@ fn unsupported_reference_error(value: &str, kind: UnsupportedModelReference) -> 
                 "'{value}' is a GGUF file. mlxcel is an MLX runtime and cannot load \
                  one directly; it loads an MLX SafeTensors checkpoint directory or \
                  the HuggingFace repo id of one.\n\
-                 Convert the file first:\n  \
+                 Convert the file first, if it holds a Llama, Mistral, Qwen2 or Qwen3 model:\n  \
                  mlxcel convert -m {value} -o {output}\n\
                  or use an MLX build of the same model, for example:\n  {example}\n\
                  See {guide}"

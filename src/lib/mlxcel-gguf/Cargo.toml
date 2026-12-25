@@ -18,11 +18,20 @@ path = "src/lib.rs"
 
 [dependencies]
 half = "2"
+mlxcel-model-spec = { path = "../mlxcel-model-spec" }
 safetensors = "0.8.0"
 serde_json = "1.0"
 thiserror = "2.0"
+# Verify external chat markers with the same encoder as the runtime.
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+
+# Use the same canonical compositions as tokenizers' NFC normalizer.
+unicode-normalization-alignments = "0.1.12"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Renames the finished checkpoint without replacing what took its name meanwhile,
+# which std cannot do and libc only through `unsafe`.
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
-# Loads the generated tokenizer.json the way the runtime does.
-tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }

@@ -2065,6 +2065,29 @@ fn reject_packed_bitlinear_as_dense(
     Ok(())
 }
 
+/// Refuse a plane that is packed but has no `.scales` to decode it with.
+///
+/// An integer weight holds quantization codes, never a dense matrix. Taken for
+/// one it would be concatenated with its siblings, which throws inside MLX and
+/// crosses the cxx bridge as an uncatchable abort when their packed widths
+/// differ, and loads the codes as weights when they agree.
+///
+/// Used by: [`FusedQKVLinear::from_weights_separate_with_mode`].
+fn reject_packed_plane_without_scales(
+    weights: &crate::weights::WeightMap,
+    prefix: &str,
+    weight: &MlxArray,
+) -> Result<(), String> {
+    let is_packed = matches!(
+        ffi::array_dtype(weight),
+        crate::dtype::BOOL..=crate::dtype::INT64
+    );
+    if is_packed && !weights.contains_key(&format!("{prefix}.scales")) {
+        return Err(format!("Scales not found: {prefix}.scales"));
+    }
+    Ok(())
+}
+
 impl Linear {
     /// Create a new linear layer
     pub fn new(weight: UniquePtr<MlxArray>, bias: Option<UniquePtr<MlxArray>>) -> Self {
@@ -3627,6 +3650,19 @@ impl UnifiedLinear {
         }
     }
 
+    /// [`Self::as_quantized_weight`] for a fused kernel that has no parameter
+    /// for a linear `bias`. `None` for a layer that carries one, so the caller
+    /// takes its graph path, where `forward` adds it.
+    ///
+    /// Used by: [`FusedQKVLinear::fused_quantized_weight`], and `o_proj` in the
+    /// Llama3 fused causal-prefill launcher in the consuming crate.
+    pub fn as_bias_free_quantized_weight(&self) -> Option<&QuantizedWeight> {
+        match self {
+            Self::Quantized { bias: Some(_), .. } => None,
+            _ => self.as_quantized_weight(),
+        }
+    }
+
     /// Return the logical dense `[out, in]` weight for diagnostics and external
     /// compiler backends that need to isolate a projection from MLX's QMM.
     pub fn dequantized_weight(&self) -> UniquePtr<MlxArray> {
@@ -4048,7 +4084,8 @@ fn qkv_packed_widths(
 ///
 /// A plane that has neither `scales` nor a floating-point weight is a packed
 /// one that lost its scales. Such a triple is broken rather than mixed, so this
-/// is `false` and the caller goes on to the path that reports it.
+/// is `false` and the caller goes on to the path that reports it, through
+/// [`reject_packed_plane_without_scales`].
 ///
 /// Used by: [`FusedQKVLinear::from_weights_separate_with_mode`].
 fn qkv_is_partly_quantized(weights: &crate::weights::WeightMap, prefixes: [&str; 3]) -> bool {
@@ -4381,6 +4418,11 @@ impl FusedQKVLinear {
                 .get(&format!("{}.weight", v_prefix))
                 .ok_or_else(|| format!("Weight not found: {}.weight", v_prefix))?;
 
+            // Name the plane that lost its scales, not a dense one before it.
+            for (plane_prefix, plane) in [(&k_prefix, k_w), (&v_prefix, v_w)] {
+                reject_packed_plane_without_scales(weights, plane_prefix, plane)?;
+            }
+
             let q_s = weights
                 .get(&format!("{}.scales", q_prefix))
                 .ok_or_else(|| format!("Scales not found: {}.scales", q_prefix))?;
@@ -4644,9 +4686,11 @@ impl FusedQKVLinear {
 
             // This path constructs Linear directly, bypassing its weight-map
             // loader. Refuse each packed plane before concatenating, even if
-            // only k or v carries the unsupported layout.
+            // only k or v carries the unsupported layout. Only q's scales chose
+            // this path, so a packed plane can also be one that lost its own.
             for (plane_prefix, plane) in [(&q_prefix, q_w), (&k_prefix, k_w), (&v_prefix, v_w)] {
                 reject_packed_bitlinear_as_dense(weights, plane_prefix, plane)?;
+                reject_packed_plane_without_scales(weights, plane_prefix, plane)?;
             }
 
             let qkv_weight = {
@@ -4758,13 +4802,15 @@ impl FusedQKVLinear {
     }
 
     /// The single packed `[q | k | v]` weight, when this layer is both fused
-    /// and quantized.
+    /// and quantized and has no linear bias.
     ///
     /// `None` for a dense fused layer and for a [`QkvProjection::Split`] layer,
-    /// whose three planes have no single packed representation. Every caller is
-    /// a fused-kernel launcher that needs exactly one packed weight, so `None`
-    /// is the "fall back to the graph path" signal they already handle for
-    /// dense weights.
+    /// whose three planes have no single packed representation. Also `None` for
+    /// a layer with a linear `bias` (Qwen2 family): the kernels take the
+    /// quantization `biases` but no linear bias, so they would drop it. Every
+    /// caller is a fused-kernel launcher that needs exactly one packed weight,
+    /// so `None` is the "fall back to the graph path" signal they already handle
+    /// for dense weights.
     ///
     /// Used by: [`Self::forward_split_rope`], [`Self::forward_split_rope_quantized`],
     /// [`Self::forward_split_norm_rope_quantized`], and the Llama3 fused
@@ -4776,7 +4822,7 @@ impl FusedQKVLinear {
         if self.fused_repr_lora_active() {
             return None;
         }
-        self.qkv_proj.fused()?.as_quantized_weight()
+        self.qkv_proj.fused()?.as_bias_free_quantized_weight()
     }
 
     /// Fused QKV projection + split.
@@ -4971,7 +5017,7 @@ impl FusedQKVLinear {
     /// Fused concatenated QKV projection + split + reshape + transpose + RoPE.
     ///
     /// Returns Q/K/V already shaped `[B, H, T, D]`. Q/K have RoPE applied.
-    /// Only available for quantized fused-QKV weights.
+    /// Only available for quantized fused-QKV weights without a linear bias.
     ///
     /// Used by: Llama3-family fused attention path.
     pub fn forward_split_rope(
@@ -5018,7 +5064,7 @@ impl FusedQKVLinear {
     /// Fused concatenated QKV projection + split + reshape + transpose + RoPE.
     ///
     /// Returns Q/K/V already shaped `[B, H, T, D]`. Q/K have RoPE applied.
-    /// Only available for quantized fused-QKV weights.
+    /// Only available for quantized fused-QKV weights without a linear bias.
     ///
     /// Used by: Gemma2 dense attention path.
     pub fn forward_split_rope_quantized(
@@ -5066,8 +5112,8 @@ impl FusedQKVLinear {
     ///
     /// Returns Q/K/V already shaped `[B, H, T, D]`. Q/K are normalized and
     /// have RoPE applied. Only available for quantized fused-QKV weights;
-    /// returns `None` for regular (non-quantized) weights so the caller can
-    /// fall back to the graph path.
+    /// returns `None` for regular (non-quantized) weights and for a layer with
+    /// a linear bias so the caller can fall back to the graph path.
     ///
     /// The Q/K norm variant is selected through the [`FusedQkNorm`] trait: a
     /// standard [`RMSNorm`] feeds its raw weight, [`GemmaRMSNorm`] feeds its
@@ -9347,6 +9393,12 @@ mod tests {
             .expect("mixed-width q/k/v must load")
     }
 
+    fn load_error(weights: &crate::weights::WeightMap) -> String {
+        FusedQKVLinear::from_weights_separate(weights, "l.self_attn", MIXED_GROUP, 4, 2, 1, 4)
+            .err()
+            .expect("broken q/k/v must not load")
+    }
+
     /// The fusability predicate is over the packed shapes, which is
     /// `concatenate`'s own precondition: `(packed_width, num_groups)` per plane.
     /// A divergence in `bits`, in `group_size`, or in both shows up in one of
@@ -9527,6 +9579,109 @@ mod tests {
             error.contains("Scales not found: l.self_attn.k_proj.scales"),
             "{error}"
         );
+    }
+
+    /// Whichever plane lost its scales is named, and so is q when all three
+    /// did. Q alone chooses between the packed and the dense path, so without
+    /// its scales the layer used to load the packed codes as a dense matrix, or
+    /// abort in `concatenate` when the widths differ.
+    #[test]
+    fn missing_scales_are_reported_for_each_qkv_plane() {
+        let layers: [(&str, fn() -> crate::weights::WeightMap); 2] = [
+            ("uniform 4-bit", || uniform_layer(4)),
+            ("mixed 4/8-bit", mixed_4_8_layer),
+        ];
+        for (layer, build) in layers {
+            for lost in [&["q"][..], &["k"], &["v"], &["q", "k", "v"]] {
+                let mut weights = build();
+                for name in lost {
+                    weights.remove(&format!("l.self_attn.{name}_proj.scales"));
+                }
+                assert_eq!(
+                    load_error(&weights),
+                    format!("Scales not found: l.self_attn.{}_proj.scales", lost[0]),
+                    "{layer} without the scales of {lost:?}"
+                );
+            }
+        }
+    }
+
+    /// The same next to a dense plane: the error names the packed plane that
+    /// lost its scales, not the dense one that never had any.
+    #[test]
+    fn missing_scales_are_not_blamed_on_a_dense_qkv_plane() {
+        for (dense, lost) in [
+            ("k", "v"),
+            ("v", "k"),
+            ("q", "k"),
+            ("q", "v"),
+            ("k", "q"),
+            ("v", "q"),
+        ] {
+            let mut weights = uniform_layer(4);
+            let prefix = format!("l.self_attn.{dense}_proj");
+            let plane = reference_dequantize(&weights, &prefix, 4);
+            weights.insert(format!("{prefix}.weight"), plane);
+            weights.remove(&format!("{prefix}.scales"));
+            weights.remove(&format!("{prefix}.biases"));
+            weights.remove(&format!("l.self_attn.{lost}_proj.scales"));
+            assert_eq!(
+                load_error(&weights),
+                format!("Scales not found: l.self_attn.{lost}_proj.scales"),
+                "dense {dense}"
+            );
+        }
+    }
+
+    /// Qwen2 puts a linear bias on q/k/v. The fused kernels take only the
+    /// quantization biases, so such a layer must decline them and project
+    /// through `forward`, which adds it. Without the bias they still run.
+    #[test]
+    fn a_linear_bias_keeps_quantized_qkv_off_the_fused_kernels() {
+        let mut weights = uniform_layer(4);
+        let x = probe_input(7, 0.03);
+        let norm = |dim: i32| RMSNorm::new(ffi::ones(&[dim], crate::dtype::FLOAT32), 1e-6);
+        let kernels_run = |layer: &FusedQKVLinear| {
+            [
+                layer.fused_quantized_weight().is_some(),
+                layer
+                    .forward_split_rope_quantized(&x, 4, 10000.0, 0)
+                    .is_some(),
+                layer
+                    .forward_split_norm_rope_quantized(&x, &norm(4), &norm(4), 4, 10000.0, 1.0, 0)
+                    .is_some(),
+            ]
+        };
+
+        let unbiased = load_mixed(&weights);
+        assert_eq!(kernels_run(&unbiased), [true; 3]);
+        let (q, k, v) = split_from(&weights).forward(&x);
+
+        let bias = |out: i32, start: f32| {
+            let values: Vec<f32> = (0..out).map(|i| start + 0.25 * i as f32).collect();
+            ffi::from_slice_f32(&values, &[out])
+        };
+        let biases = [
+            ("q", bias(8, 1.0)),
+            ("k", bias(4, -3.0)),
+            ("v", bias(4, 5.0)),
+        ];
+        for (name, bias) in &biases {
+            weights.insert(format!("l.self_attn.{name}_proj.bias"), ffi::copy(bias));
+        }
+        let biased = load_mixed(&weights);
+        assert!(!biased.qkv_proj.is_split(), "a bias does not split a layer");
+        assert_eq!(kernels_run(&biased), [false; 3]);
+
+        let outputs = biased.forward(&x);
+        for ((name, bias), projected, actual) in [
+            (&biases[0], &q, &outputs.0),
+            (&biases[1], &k, &outputs.1),
+            (&biases[2], &v, &outputs.2),
+        ] {
+            let expected = ffi::add(projected, bias);
+            assert_eq!(plane_max_abs_diff(&expected, actual), 0.0, "{name}");
+        }
     }
 
     /// The fused-kernel launchers need one packed plane. A split layer has

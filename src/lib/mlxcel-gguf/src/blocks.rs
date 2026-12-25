@@ -36,7 +36,7 @@
 //!
 //! The codes of the IQ4 types stand for sixteen unevenly spaced integers
 //! ([`IQ4_VALUES`]). Those need 8-bit codes here, which doubles the size of the
-//! tensor but keeps every value.
+//! tensor but keeps every one of them.
 //!
 //! Q6_K has a scale per 16 weights, and MLX has no affine kernel for groups
 //! that small, so it is decoded and quantized again at 8 bits per weight. The

@@ -74,12 +74,13 @@ const NEUTRAL_NAMESPACES: [&str; 5] = [
 
 /// Metadata under `{arch}.` that is read, or that has no effect on the
 /// computation. Anything else is reported to the user.
-const KNOWN_KEYS: [&str; 23] = [
+const KNOWN_KEYS: [&str; 24] = [
     "attention.causal",
     "attention.head_count",
     "attention.head_count_kv",
     "attention.key_length",
     "attention.layer_norm_rms_epsilon",
+    "attention.sliding_window",
     "attention.value_length",
     "block_count",
     "context_length",
@@ -219,7 +220,16 @@ impl Model {
                 "rotary embeddings over {n} of {head_dim} head dimensions are not supported"
             ));
         }
-        let Some(norm_eps) = gguf.float(&key("attention.layer_norm_rms_epsilon"))? else {
+        // The runtime computes with these two in float32, where a value that is
+        // not positive turns the hidden states into NaN without any error.
+        let positive = |suffix: &str| match gguf.float(&key(suffix))? {
+            Some(v) if v <= 0.0 || !(v as f32).is_normal() => malformed(format!(
+                "{} is {v}, which is not a positive float32",
+                key(suffix)
+            )),
+            v => Ok(v),
+        };
+        let Some(norm_eps) = positive("attention.layer_norm_rms_epsilon")? else {
             return malformed(format!(
                 "{} is missing",
                 key("attention.layer_norm_rms_epsilon")
@@ -232,8 +242,18 @@ impl Model {
             return malformed("the token embedding is missing");
         };
 
-        let rope_theta = gguf.float(&key("rope.freq_base"))?.unwrap_or(10000.0);
+        let rope_theta = positive("rope.freq_base")?.unwrap_or(10000.0);
         let rope_scaling = read_rope_scaling(gguf, name, head_dim, rope_theta)?;
+        let context = gguf.uint(&key("context_length"))?;
+        // The runtime attends to the whole context in all three architectures.
+        if let Some(window) = gguf.uint(&key("attention.sliding_window"))?
+            && window > 0
+            && context.is_none_or(|context| window < context)
+        {
+            return unsupported(format!(
+                "attention over a sliding window of {window} tokens is not supported"
+            ));
+        }
         let has = |tensor: &str| gguf.tensor(tensor).is_some();
         Ok(Self {
             arch,
@@ -244,7 +264,7 @@ impl Model {
             heads,
             kv_heads,
             head_dim,
-            context: gguf.uint(&key("context_length"))?,
+            context,
             rope_theta,
             rope_scaling,
             norm_eps,

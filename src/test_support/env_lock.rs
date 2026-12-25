@@ -73,7 +73,8 @@ pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
 /// checks.
 ///
 /// Used by: the Qwen4-Exp ModelOpt tests (`qwen4_exp_modelopt_tests.rs`,
-/// `qwen4_exp_sanitize_tests.rs`).
+/// `qwen4_exp_sanitize_tests.rs`) and the Llama3 fused-launcher bias test
+/// (`llama3_tests.rs`).
 pub(crate) struct ScopedEnv {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }

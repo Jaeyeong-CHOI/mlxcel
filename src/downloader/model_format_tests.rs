@@ -162,6 +162,10 @@ fn gguf_diagnostic_names_the_value_the_reason_and_a_replacement() {
         "diagnostic must give the conversion command: {text}"
     );
     assert!(
+        text.contains("Llama, Mistral, Qwen2 or Qwen3"),
+        "diagnostic must say what can be converted, which this model cannot: {text}"
+    );
+    assert!(
         text.contains("-m mlx-community/gemma-3-4b-it-4bit"),
         "diagnostic must offer a concrete MLX replacement: {text}"
     );

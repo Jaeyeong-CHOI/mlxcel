@@ -42,7 +42,7 @@ use super::{
     FUSED_ROPE_ENV_VARS, Llama3Model, ModelArgs, fused_rope_append_explicitly_requested,
 };
 use crate::models::rope_utils::{RopeScalingKind, RopeScalingSpec};
-use crate::test_support::env_lock::env_lock;
+use crate::test_support::env_lock::{ScopedEnv, env_lock};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::weights::WeightMap;
@@ -436,6 +436,10 @@ fn quantized_attention(rope_traditional: bool) -> Attention {
 /// [`quantized_attention`] with an extra `config.json` fragment, so the same
 /// fixture can carry a `rope_scaling` block.
 fn quantized_attention_with(rope_traditional: bool, extra: &str) -> Attention {
+    quantized_attention_from(&quantized_attention_weights(), rope_traditional, extra)
+}
+
+fn quantized_attention_weights() -> WeightMap {
     const GROUP_SIZE: i32 = 32;
     const BITS: i32 = 4;
     let hidden = 64;
@@ -465,7 +469,10 @@ fn quantized_attention_with(rope_traditional: bool, extra: &str) -> Attention {
             );
         }
     }
+    weights
+}
 
+fn quantized_attention_from(weights: &WeightMap, rope_traditional: bool, extra: &str) -> Attention {
     let quantization = r#""quantization": { "group_size": 32, "bits": 4 }"#;
     let fragment = if extra.is_empty() {
         quantization.to_string()
@@ -474,7 +481,7 @@ fn quantized_attention_with(rope_traditional: bool, extra: &str) -> Attention {
     };
     let mut args = parse_llama_config(&fragment);
     args.rope_traditional = rope_traditional;
-    Attention::from_weights(&weights, &args, "model.layers.0.self_attn").unwrap()
+    Attention::from_weights(weights, &args, "model.layers.0.self_attn").unwrap()
 }
 
 #[test]
@@ -537,6 +544,65 @@ fn a_traditional_rope_block_is_routed_around_the_fused_prefill_launcher() {
         "the launcher path must be observably a different rotation, or the equality above \
          proves nothing (gap {convention_gap})"
     );
+}
+
+#[test]
+fn a_linear_bias_is_routed_around_the_fused_launchers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // Neither launcher takes a linear bias, so a layer that has one must give
+    // the same output whether or not a launcher was requested. Qwen2 puts it on
+    // q/k/v only, a Llama config with `attention_bias` on `o_proj` as well; the
+    // `o_proj` case stands alone here so the q/k/v bias cannot mask it.
+    let unbiased = quantized_attention(false);
+    assert!(
+        unbiased.qkv_proj.fused_quantized_weight().is_some()
+            && unbiased.o_proj.as_quantized_weight().is_some(),
+        "the fixture must be quantized, or the launchers are unreachable and this test is blind"
+    );
+
+    let x = filled(&[1, 8, 64]);
+    let run = |attention: &Attention| {
+        let mut cache = KVCache::new();
+        let out = attention.forward(&x, &mut cache, None);
+        mlxcel_core::eval(&out);
+        out
+    };
+    let plain = run(&unbiased);
+
+    let qkv = ["q_proj", "k_proj", "v_proj"];
+    for (biased, env) in [
+        (&qkv[..], FUSED_CAUSAL_PREFILL_ENV),
+        (&qkv[..], FUSED_QKV_SPLIT_ROPE_ENV),
+        (&["o_proj"][..], FUSED_CAUSAL_PREFILL_ENV),
+    ] {
+        let mut weights = quantized_attention_weights();
+        for name in biased {
+            weights.insert(
+                format!("model.layers.0.self_attn.{name}.bias"),
+                filled(&[64]),
+            );
+        }
+        let attention = quantized_attention_from(&weights, false, "");
+        let baseline = run(&attention);
+
+        let requested = {
+            let _env_guard = env_lock();
+            let _launcher = ScopedEnv::set(&[env], env, "1");
+            run(&attention)
+        };
+
+        assert_eq!(
+            max_abs_diff(&baseline, &requested),
+            0.0,
+            "{env} must not drop the linear bias of {biased:?}"
+        );
+        let bias_gap = max_abs_diff(&baseline, &plain);
+        assert!(
+            bias_gap > 1e-3,
+            "the bias of {biased:?} must be observable, or the equality above proves nothing \
+             (gap {bias_gap})"
+        );
+    }
 }
 
 // The rope_scaling contract (#1355).

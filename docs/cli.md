@@ -67,20 +67,24 @@ Where MLX has a format with the same group size, the quantized values are carrie
 | Q4_0, Q4_1, Q4_K | 4-bit affine, same codes |
 | Q5_0, Q5_1, Q5_K | 5-bit affine, same codes |
 | Q8_0 | 8-bit affine, same codes |
-| IQ4_NL, IQ4_XS | 8-bit affine, same values |
+| IQ4_NL, IQ4_XS | 8-bit affine, the integers that the codes stand for |
 | Q6_K | Decoded and quantized again at 8 bits, which the command reports |
 | F16, BF16, F32 | float16 |
+
+In a Q4_K, Q5_K or IQ4_XS tensor, the scale of a group (and its minimum, for the first two) is the product of a shared float16 and a 6-bit number. MLX stores the product itself, rounded to float16, which moves it by at most 0.05% for finite products in range. Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL weights are exactly the same.
 
 A `Q4_K_M` or `Q5_K_M` file mixes these types, and `config.json` records the bit width of every module that differs from the rest. MLX stores a 16-bit scale and a 16-bit bias for every 32 weights, so the checkpoint is larger than the GGUF: by about 5% for a `Q8_0` file and 10 to 20% for `Q4_K_M` and `Q5_K_M`. A `Q6_K` file grows by about 35%, to the size that `Q8_0` gives, so start from the `Q8_0` file when there is one. IQ4 tensors double in size, because their values are unevenly spaced and need 8 bits to stay the same. Some files, such as the `UD-Q4_K_XL` ones, hold a few of them; for a file made of nothing else, a 4-bit MLX build of the model is the better choice.
 
 What the command does not handle, it refuses with a reason:
 
-- **Architectures.** Dense text models with the `llama`, `qwen2` or `qwen3` architecture, which covers Llama, Mistral, Qwen2, Qwen2.5 and Qwen3 and models derived from them. Mixture-of-experts, vision and embedding models are refused, and so is YaRN RoPE scaling.
+- **Architectures.** Dense text models with the `llama`, `qwen2` or `qwen3` architecture, which covers Llama, Mistral, Qwen2, Qwen2.5 and Qwen3 and models derived from them. Mixture-of-experts, vision and embedding models are refused, and so are YaRN RoPE scaling and attention over a sliding window that is shorter than the context.
 - **Tensor types.** Q2_K, Q3_K, IQ1 to IQ3 and other types with smaller groups or codebooks.
 - **Split files.** Join them first with `llama-gguf-split --merge`.
-- **Tokenizers.** A GGUF only names the rule that splits text ahead of the merges. `convert` knows the rules of Llama 3, Mistral's Tekken, Qwen2 and Qwen3, DeepSeek-R1-Distill-Qwen and SmolLM, and it rebuilds SentencePiece vocabularies such as Llama 2's. For any other, pass `--tokenizer <dir>` with the original model's `tokenizer.json` and the files next to it. A tokenizer that does not match the GGUF is refused. When the GGUF has no vocabulary to compare it with, the command warns that nothing was checked. A chat template that is missing there is taken from the GGUF.
+- **Tokenizers.** A GGUF only names the rule that splits text ahead of the merges. `convert` knows the rules of Llama 3, Mistral's Tekken, Qwen2 and Qwen3, DeepSeek-R1-Distill-Qwen and SmolLM, and it rebuilds SentencePiece vocabularies such as Llama 2's. For any other, pass `--tokenizer <dir>` with the original model's `tokenizer.json` and the files next to it. A tokenizer with other tokens or merges than the GGUF is refused. When the GGUF has no vocabulary to compare it with, the command warns that nothing was checked. A chat template that is missing there is taken from the GGUF, and so are the BOS and EOS tokens that it refers to when neither `tokenizer_config.json` nor `special_tokens_map.json` mentions them.
 
 Two details can differ from the original model, because older GGUF files do not record them. SentencePiece vocabularies then get a space in front of the text at the start and after every special token, as in llama.cpp. That is right for most models, but Mistral 7B v0.3 only adds one at the start and CodeQwen1.5 adds none. The command warns when a file is likely to be affected, and `--tokenizer` keeps the original rule. The sampling defaults of `generation_config.json` are only there when the GGUF stores them.
+
+Not every command follows all of these defaults. `run`, `generate`, `serve` and `mlxcel-server` use the temperature, top-k and top-p of the file, but only `serve` and `mlxcel-server` use its min-p, and none of them uses its repetition penalty. When a converted model asks for one that is left out, `convert` prints the flags to pass: `--min-p`, and `--repetition-penalty` for `run` and `generate` or `--repeat-penalty` for `serve` and `mlxcel-server`.
 
 ## Speculative decoding
 

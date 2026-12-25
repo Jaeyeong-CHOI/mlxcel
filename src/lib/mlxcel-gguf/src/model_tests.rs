@@ -167,6 +167,15 @@ fn refuses_what_the_hugging_face_layout_cannot_express() {
             "yarn",
         ),
         (
+            set("llama.attention.sliding_window", Meta::U32(4095)),
+            "sliding window of 4095",
+        ),
+        // Nothing says that the context ends before the window does.
+        (
+            set("llama.attention.sliding_window", Meta::U32(4096)).unset("llama.context_length"),
+            "sliding window of 4096",
+        ),
+        (
             llama().tensor(
                 "blk.0.ffn_gate_exps.weight",
                 &[4],
@@ -187,6 +196,11 @@ fn refuses_inconsistent_hyperparameters() {
     let llama = || tiny_model("llama");
     let set = |key: &str, value: u32| llama().set(&format!("llama.{key}"), Meta::U32(value));
     let huge = || Meta::Raw(10, vec![0xff; 8]);
+    let float = |key: &str, value: f32| llama().set(&format!("llama.{key}"), Meta::F32(value));
+    let double = |key: &str, value: f64| {
+        let value = Meta::Raw(12, value.to_le_bytes().to_vec());
+        llama().set(&format!("llama.{key}"), value)
+    };
     for (b, reason) in [
         (llama().unset("general.architecture"), "is missing"),
         (llama().unset("llama.block_count"), "is missing"),
@@ -230,6 +244,31 @@ fn refuses_inconsistent_hyperparameters() {
         (set("attention.key_length", 32), "the metadata calls for"),
         (set("embedding_length", 128), "the metadata calls for"),
         (set("feed_forward_length", 256), "the metadata calls for"),
+        (
+            float("attention.layer_norm_rms_epsilon", 0.0),
+            "rms_epsilon is 0, which is not a positive",
+        ),
+        (
+            float("attention.layer_norm_rms_epsilon", -1.0),
+            "rms_epsilon is -1, which is not a positive",
+        ),
+        (
+            float("rope.freq_base", 0.0),
+            "freq_base is 0, which is not a positive",
+        ),
+        (
+            float("rope.freq_base", -10000.0),
+            "freq_base is -10000, which is not a positive",
+        ),
+        // Positive, but zero or infinite as a float32.
+        (
+            double("attention.layer_norm_rms_epsilon", 1e-60),
+            "which is not a positive float32",
+        ),
+        (
+            double("rope.freq_base", 1e60),
+            "which is not a positive float32",
+        ),
     ] {
         let message = refusal(&b);
         assert!(message.starts_with("malformed"), "{message}");
@@ -247,8 +286,18 @@ fn accepts_neutral_values() {
         ("llama.attention.causal", Meta::Bool(true)),
         ("llama.attention.value_length", Meta::U32(64)),
         ("llama.rope.dimension_count", Meta::U32(64)),
+        ("llama.attention.sliding_window", Meta::U32(0)),
+        // A window as long as the context, or longer, hides nothing.
+        ("llama.attention.sliding_window", Meta::U32(4096)),
+        ("llama.attention.sliding_window", Meta::U32(131_072)),
+        // As small as Helium's, which has to stay accepted.
+        ("llama.attention.layer_norm_rms_epsilon", Meta::F32(1e-8)),
+        ("llama.rope.freq_base", Meta::F32(1.0)),
     ] {
-        read(&tiny_model("llama").set(key, value)).unwrap();
+        let gguf = open(&tiny_model("llama").set(key, value));
+        let model = Model::read(&gguf).unwrap();
+        assert!(model.unknown_keys(&gguf).is_empty(), "{key}");
+        model.map_tensors(&gguf).unwrap();
     }
 }
 

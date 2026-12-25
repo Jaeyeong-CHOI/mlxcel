@@ -81,6 +81,40 @@ fn decodes_what_the_official_package_decodes() {
     }
 }
 
+/// The scale of an IQ4_XS group is a 6-bit number times a shared float16. The
+/// product can take more than the 11 bits of a float16, and rounding it moves
+/// every value of the group by the same factor, at most 1 in 2048.
+#[test]
+fn iq4_xs_values_are_off_by_the_rounding_of_their_scale() {
+    for shared in [0x1400u16, 0x1401, 0x1555, 0x17ff, 0x2c03, 0x95a7] {
+        let shared = f16::from_bits(shared);
+        for first in (0..64u8).step_by(8) {
+            let mut block = [0u8; 136];
+            block[..2].copy_from_slice(&shared.to_le_bytes());
+            for g in 0..8 {
+                let scale = first + g as u8;
+                block[2 + g / 4] |= scale >> 4 << (g % 4 * 2);
+                block[4 + g / 2] |= (scale & 15) << (g % 2 * 4);
+            }
+            for (i, byte) in block[8..].iter_mut().enumerate() {
+                *byte = (i % 16) as u8 * 0x11;
+            }
+            let converted = to_affine(GgmlType::IQ4_XS, &block).unwrap();
+            for (i, got) in dequantize(&converted, 8).into_iter().enumerate() {
+                let scale = f32::from(first) + (i / GROUP) as f32 - 32.0;
+                let exact = shared.to_f32() * scale * f32::from(IQ4_VALUES[i % 16]);
+                assert!(
+                    (got - exact).abs() <= exact.abs() / 2048.0,
+                    "{shared:?} times {scale}: {got} for {exact}"
+                );
+                if shared.to_bits() == 0x1401 && scale == 3.0 {
+                    assert_ne!(got, exact, "3 times 1025 takes 12 bits");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn plane_sizes_match_the_block_table() {
     let mut rng = Rng(3);

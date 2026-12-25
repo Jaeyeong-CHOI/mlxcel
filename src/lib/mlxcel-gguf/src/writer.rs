@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use safetensors::Dtype;
@@ -150,15 +150,12 @@ impl StagedDir {
     /// Everything that would make [`Self::commit`] fail has to be found here,
     /// before the work is done.
     pub fn create(target: &Path) -> Result<Self> {
-        let refuse = |why: &str| {
-            Err(GgufError::Output(format!(
-                "the output {} {why}",
-                target.display()
-            )))
-        };
-        let creating = |path: &Path, e| GgufError::io(format!("creating {}", path.display()), e);
+        Self::create_with(target, RENAME)
+    }
+
+    fn create_with(target: &Path, atomic: Rename) -> Result<Self> {
         let Some(name) = target.file_name() else {
-            return refuse("does not name a new directory");
+            return Err(unusable(target, "does not name a new directory"));
         };
         let mut staging_name = std::ffi::OsString::from(".");
         staging_name.push(name);
@@ -171,14 +168,23 @@ impl StagedDir {
             fs::create_dir_all(parent).map_err(|e| creating(parent, e))?;
         }
         if fs::symlink_metadata(&target).is_ok() {
-            return refuse("already exists; choose a new directory");
+            return Err(unusable(&target, TAKEN));
         }
         fs::create_dir(&staging).map_err(|e| creating(&staging, e))?;
-        Ok(Self {
+        let staged = Self {
             staging,
             target,
             committed: false,
-        })
+        };
+        // Exercise the actual operation on the output filesystem before
+        // writing weights. Both names stay private and Drop cleans up on error.
+        let from = staged.path().join("probe");
+        let to = staged.path().join("renamed");
+        fs::create_dir(&from)
+            .and_then(|()| rename_to_new(&from, &to, atomic))
+            .and_then(|()| fs::remove_dir(&to))
+            .map_err(|e| creating(&staged.target, e))?;
+        Ok(staged)
     }
 
     pub fn path(&self) -> &Path {
@@ -186,9 +192,20 @@ impl StagedDir {
     }
 
     /// Move the finished directory to its real name.
-    pub fn commit(mut self) -> Result<()> {
-        fs::rename(&self.staging, &self.target)
-            .map_err(|e| GgufError::io(format!("creating {}", self.target.display()), e))?;
+    ///
+    /// # Errors
+    ///
+    /// When something has taken the name since [`Self::create`]. It stays as it
+    /// is, and the finished directory is deleted.
+    pub fn commit(self) -> Result<()> {
+        self.commit_with(RENAME)
+    }
+
+    fn commit_with(mut self, atomic: Rename) -> Result<()> {
+        rename_to_new(&self.staging, &self.target, atomic).map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => unusable(&self.target, TAKEN),
+            _ => creating(&self.target, e),
+        })?;
         self.committed = true;
         Ok(())
     }
@@ -200,6 +217,65 @@ impl Drop for StagedDir {
             // Best effort: the error that led here is the one to report.
             let _ = fs::remove_dir_all(&self.staging);
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type Rename = fn(
+    rustix::fd::BorrowedFd<'static>,
+    std::path::PathBuf,
+    rustix::fd::BorrowedFd<'static>,
+    std::path::PathBuf,
+    rustix::fs::RenameFlags,
+) -> rustix::io::Result<()>;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const RENAME: Rename = rustix::fs::renameat_with;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+type Rename = fn(&Path, &Path) -> io::Result<()>;
+#[cfg(windows)]
+// MoveFileEx cannot replace a directory.
+const RENAME: Rename = |from, to| fs::rename(from, to);
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+const RENAME: Rename = |_, _| {
+    Err(io::Error::new(
+        ErrorKind::Unsupported,
+        "atomic no-replace rename unavailable",
+    ))
+};
+
+const TAKEN: &str = "already exists; choose a new directory";
+
+fn unusable(target: &Path, why: &str) -> GgufError {
+    GgufError::Output(format!("the output {} {why}", target.display()))
+}
+
+fn creating(path: &Path, e: io::Error) -> GgufError {
+    GgufError::io(format!("creating {}", path.display()), e)
+}
+
+/// Rename a directory to a name that nothing has.
+///
+/// A plain rename replaces an empty directory, so the system has to check the
+/// name and take it in one step.
+fn rename_to_new(from: &Path, to: &Path, atomic: Rename) -> io::Result<()> {
+    // Fail closed if the kernel or filesystem lacks NOREPLACE.
+    // A metadata check followed by rename would race another creator.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, RenameFlags};
+        atomic(
+            CWD,
+            from.to_owned(),
+            CWD,
+            to.to_owned(),
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        atomic(from, to)
     }
 }
 

@@ -163,6 +163,39 @@ fn commit_does_not_replace_files_that_appeared_meanwhile() {
     assert_eq!(entries(root.path()), ["model"], "the staging copy is gone");
 }
 
+/// A plain rename would put the checkpoint in the place of an empty directory.
+#[test]
+fn commit_does_not_replace_an_empty_directory_that_appeared_meanwhile() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("model");
+    let staged = StagedDir::create(&target).unwrap();
+    fs::write(staged.path().join("config.json"), b"{}").unwrap();
+    fs::create_dir(&target).unwrap();
+    let error = staged.commit().unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert!(entries(&target).is_empty());
+    assert_eq!(entries(root.path()), ["model"], "the staging copy is gone");
+}
+
+#[test]
+fn concurrent_publishers_leave_exactly_one_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("model");
+    let first = StagedDir::create(&target).unwrap();
+    // Distinct staging paths model different process IDs.
+    let mut second = StagedDir::create(&root.path().join("other")).unwrap();
+    second.target = target.clone();
+    fs::write(first.path().join("first"), b"{}").unwrap();
+    fs::write(second.path().join("second"), b"{}").unwrap();
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| first.commit().is_ok());
+        let b = second.commit().is_ok();
+        assert_ne!(a.join().unwrap(), b);
+        assert_eq!(entries(&target), [if b { "second" } else { "first" }]);
+    });
+    assert_eq!(entries(root.path()), ["model"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn refuses_a_symlink_as_target() {
@@ -172,4 +205,41 @@ fn refuses_a_symlink_as_target() {
     let link = root.path().join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     assert!(StagedDir::create(&link).is_err());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const UNSUPPORTED: Rename = |_, _, _, _, flags| {
+    assert_eq!(flags, rustix::fs::RenameFlags::NOREPLACE);
+    Err(rustix::io::Errno::OPNOTSUPP)
+};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const UNSUPPORTED: Rename = |_, _| Err(ErrorKind::Unsupported.into());
+
+#[test]
+fn unsupported_rename_fails_before_writing_weights() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("out");
+    assert!(StagedDir::create_with(&target, UNSUPPORTED).is_err());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn unsupported_rename_at_commit_never_falls_back() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("out");
+    let staged = StagedDir::create(&target).unwrap();
+    fs::write(staged.path().join("weights"), b"data").unwrap();
+    // The target is free: a fallback to ordinary rename would succeed.
+    let error = staged.commit_with(UNSUPPORTED).unwrap_err();
+    let GgufError::Io { source, .. } = error else {
+        panic!("expected a filesystem error: {error}");
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(
+        source.raw_os_error(),
+        Some(rustix::io::Errno::OPNOTSUPP.raw_os_error())
+    );
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    assert_eq!(source.kind(), ErrorKind::Unsupported);
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }

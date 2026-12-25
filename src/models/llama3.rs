@@ -732,6 +732,8 @@ impl Attention {
         // row-invariant there; the fused launchers form their own products.
         let row_invariant = mlxcel_core::row_invariant::active();
 
+        // The prefill launcher has no parameter for a linear bias, on q/k/v or
+        // on `o_proj`, so either one keeps the layer on the graph path.
         if l > 1
             && !row_invariant
             && mask.is_none()
@@ -740,8 +742,14 @@ impl Attention {
             && std::env::var(FUSED_CAUSAL_PREFILL_ENV).is_ok()
             && let (Some(qkv_weight), Some(o_weight)) = (
                 self.qkv_proj.fused_quantized_weight(),
-                self.o_proj.as_quantized_weight(),
+                self.o_proj.as_bias_free_quantized_weight(),
             )
+            // The bridge receives a single quantization layout for both products.
+            && qkv_weight.bits == o_weight.bits
+            && qkv_weight.group_size == o_weight.group_size
+            && qkv_weight.mode == o_weight.mode
+            && qkv_weight.global_scale.is_none()
+            && o_weight.global_scale.is_none()
         {
             let mut output = UniquePtr::null();
             let mut k = UniquePtr::null();

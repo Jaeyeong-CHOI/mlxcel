@@ -2332,11 +2332,14 @@ name = "mlxcel-gguf"
 version = "0.10.0-rc.1"
 dependencies = [
  "half",
+ "mlxcel-model-spec",
+ "rustix",
  "safetensors",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokenizers",
+ "unicode-normalization-alignments",
 ]
 
 [[package]]
